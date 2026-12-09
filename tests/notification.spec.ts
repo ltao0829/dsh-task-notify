@@ -199,16 +199,27 @@ describe('notifyEvent', () => {
 })
 
 describe('custom templates', () => {
-  it('expands the {title} {session} {kind} placeholders', async () => {
+  it('expands the {title} {session} {kind} {cwd} {duration} placeholders', async () => {
     const { notifyEvent } = await import('../src/client/notify.ts')
     notifyEvent(
-      { kind: 'turn', sessionId: 's1', title: 'Build feature' },
-      { ...base, templateTitle: '[{kind}] {title}', templateBody: 'session: {session}' },
+      { kind: 'turn', sessionId: 's1', title: 'Build feature', cwd: '/repo/dsh-app', durationMs: 65_000 },
+      { ...base, templateTitle: '[{kind}] {cwd} · {title}', templateBody: 'session: {session} ({duration})' },
       t,
     )
     const text = toastHost().textContent!
-    expect(text).toContain('[任务已完成] Build feature')
-    expect(text).toContain('session: s1')
+    expect(text).toContain('[任务已完成] dsh-app · Build feature')
+    expect(text).toContain('session: s1 (1m 5s)')
+  })
+
+  it('skips toast rendering when toast option is explicitly false', async () => {
+    const { notifyEvent } = await import('../src/client/notify.ts')
+    notifyEvent(
+      { kind: 'turn', sessionId: 's1', title: 'Silent toast' },
+      { ...base, toast: false, browser: true },
+      t,
+    )
+    expect(document.querySelector('[data-task-notify-toasts]')).toBeNull()
+    expect(MockNotification.instances).toHaveLength(1)
   })
 
   it('maps {title} to the job label for job events', async () => {

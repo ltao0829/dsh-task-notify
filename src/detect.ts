@@ -28,6 +28,7 @@ export interface PendingView {
 export interface SessionRowView {
   running: boolean
   title?: string
+  cwd?: string
   pending?: PendingView
   /** Whether this session is a child subagent session. */
   isSubagent?: boolean
@@ -54,10 +55,10 @@ export interface SnapshotView {
 
 /** One transition observed between two snapshots. */
 export type CompletionEvent =
-  | { kind: 'turn'; sessionId: string; title?: string }
-  | { kind: 'job'; sessionId: string; job: JobRowView }
-  | { kind: 'review'; sessionId: string; pending: string; title?: string }
-  | { kind: 'failure'; sessionId: string; title?: string; message: string }
+  | { kind: 'turn'; sessionId: string; title?: string; cwd?: string; durationMs?: number }
+  | { kind: 'job'; sessionId: string; cwd?: string; job: JobRowView }
+  | { kind: 'review'; sessionId: string; pending: string; title?: string; cwd?: string }
+  | { kind: 'failure'; sessionId: string; title?: string; cwd?: string; message: string }
 
 /** Job states that count as "finished". */
 const SETTLED: ReadonlySet<JobStatus> = new Set(['completed', 'killed', 'failed'])
@@ -113,6 +114,7 @@ export function toSnapshotView(
     sessions[id] = {
       running: observed?.running ?? row.running,
       ...(row.displayTitle === undefined ? {} : { title: row.displayTitle }),
+      ...(typeof row.cwd === 'string' && row.cwd !== '' ? { cwd: row.cwd } : {}),
       ...(pending === undefined ? {} : { pending }),
       ...(isSubagent ? { isSubagent: true } : {}),
       ...(isMainView ? { isMainView: true } : {}),
@@ -148,7 +150,12 @@ export function diffCompletions(prev: SnapshotView | null, next: SnapshotView): 
     const before = prev.sessions[sessionId]
     if (before === undefined) continue
     if (before.running && !row.running) {
-      events.push({ kind: 'turn', sessionId, ...(row.title === undefined ? {} : { title: row.title }) })
+      events.push({
+        kind: 'turn',
+        sessionId,
+        ...(row.title === undefined ? {} : { title: row.title }),
+        ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
+      })
     }
     // A pending interaction is identified by its opaque request key, so a
     // replacement request (approval followed by a question) fires again while a
@@ -160,15 +167,17 @@ export function diffCompletions(prev: SnapshotView | null, next: SnapshotView): 
         sessionId,
         pending: pending.kind,
         ...(row.title === undefined ? {} : { title: row.title }),
+        ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
       })
     }
   }
   for (const [sessionId, jobs] of Object.entries(next.jobs)) {
     const prevById = new Map((prev.jobs[sessionId] ?? []).map((job) => [job.id, job]))
+    const cwd = next.sessions[sessionId]?.cwd
     for (const job of jobs) {
       const before = prevById.get(job.id)
       if (before !== undefined && !SETTLED.has(before.status) && SETTLED.has(job.status)) {
-        events.push({ kind: 'job', sessionId, job })
+        events.push({ kind: 'job', sessionId, ...(cwd === undefined ? {} : { cwd }), job })
       }
     }
   }

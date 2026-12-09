@@ -7,6 +7,12 @@
  * @module @ltao0829/dsh-task-notify/shared/bridge
  */
 
+import {
+  clampMinDurationSeconds,
+  sanitizeRoutingRules,
+  type RoutingRule,
+} from './rules.ts'
+
 /** Exact `/api/*` endpoints mounted by the host bridge on `connection.fetch`. */
 export const BRIDGE_STATUS_PATH = '/api/task-notify/status'
 export const BRIDGE_SETTINGS_PATH = '/api/task-notify/settings'
@@ -54,6 +60,8 @@ export interface HostBridgeSettings {
   templateTitle: string
   templateBody: string
   mutedSessions: string[]
+  minDurationSeconds: number
+  rules: RoutingRule[]
 }
 
 export const DEFAULT_HOST_SETTINGS: HostBridgeSettings = {
@@ -71,6 +79,8 @@ export const DEFAULT_HOST_SETTINGS: HostBridgeSettings = {
   templateTitle: '',
   templateBody: '',
   mutedSessions: [],
+  minDurationSeconds: 0,
+  rules: [],
 }
 
 const HH_MM = /^([01]\d|2[0-3]):([0-5]\d)$/
@@ -146,6 +156,8 @@ export function sanitizeHostSettings(raw: unknown): HostBridgeSettings | undefin
     templateTitle: text('templateTitle'),
     templateBody: text('templateBody'),
     mutedSessions,
+    minDurationSeconds: clampMinDurationSeconds(src.minDurationSeconds),
+    rules: sanitizeRoutingRules(src.rules),
   }
 }
 

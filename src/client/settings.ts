@@ -10,12 +10,19 @@ import {
   OS_CHANNEL_MODES,
   type OsChannelMode,
 } from '../shared/bridge.ts'
+import {
+  clampMinDurationSeconds,
+  sanitizeRoutingRules,
+  type RoutingRule,
+  type RuleAction,
+  type RuleEventKind,
+} from '../shared/rules.ts'
 import { pushSettingsToHost } from './host-bridge.ts'
 
 /** Which sound a reminder plays. */
 export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom'
 
-export type { OsChannelMode }
+export type { OsChannelMode, RoutingRule, RuleAction, RuleEventKind }
 
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left'
@@ -73,6 +80,10 @@ export interface TaskNotifySettings {
   quietTo: string
   /** Session ids that never trigger a reminder. */
   mutedSessions: string[]
+  /** Global minimum elapsed turn seconds before triggering a reminder (0 disables). */
+  minDurationSeconds: number
+  /** Ordered conditional routing rules evaluated top-to-bottom. */
+  rules: RoutingRule[]
 }
 
 const DEFAULTS: TaskNotifySettings = {
@@ -98,11 +109,13 @@ const DEFAULTS: TaskNotifySettings = {
   quietFrom: '22:00',
   quietTo: '08:00',
   mutedSessions: [],
+  minDurationSeconds: 0,
+  rules: [],
 }
 
 /** Return a fresh copy of the default settings snapshot. */
 export function defaultSettings(): TaskNotifySettings {
-  return { ...DEFAULTS, mutedSessions: [] }
+  return { ...DEFAULTS, mutedSessions: [], rules: [] }
 }
 
 /** Current storage key — the record shape is defined by {@link TaskNotifySettings}. */
@@ -224,6 +237,8 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     quietFrom: str(parsed.quietFrom, DEFAULTS.quietFrom),
     quietTo: str(parsed.quietTo, DEFAULTS.quietTo),
     mutedSessions: normalizeMutedSessions(parsed.mutedSessions),
+    minDurationSeconds: clampMinDurationSeconds(parsed.minDurationSeconds),
+    rules: sanitizeRoutingRules(parsed.rules),
   }
 }
 

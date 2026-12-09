@@ -489,6 +489,52 @@
   font-variant-numeric: tabular-nums;
 }
 
+.ruleList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ruleItem {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, #30363d);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-overlay, #0d1117);
+}
+
+.ruleHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ruleName {
+  flex: 1 1 160px;
+  min-width: 120px;
+}
+
+.ruleGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.ruleActions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ruleKindChip[aria-pressed="true"] {
+  border-color: var(--dsw-alias-interactive-border, rgba(59, 130, 246, 0.55));
+  background: var(--dsw-alias-interactive-bg, rgba(59, 130, 246, 0.14));
+  color: var(--dsw-alias-label-primary, #e6edf3);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .card,
   .switch,

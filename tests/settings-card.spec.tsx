@@ -52,6 +52,8 @@ const DEFAULTS: TaskNotifySettings = {
   quietFrom: '22:00',
   quietTo: '08:00',
   mutedSessions: [],
+  minDurationSeconds: 0,
+  rules: [],
 }
 
 let container: HTMLElement
@@ -355,5 +357,45 @@ describe('TaskNotifySettingsCard', () => {
 
     await click(container.querySelector('[data-action="test-notify"]')!)
     expect(fetchMock).toHaveBeenCalledWith('/api/task-notify/test', expect.objectContaining({ method: 'POST' }))
+  })
+
+  it('configures minDurationSeconds and adds, edits, reorders, toggles, and deletes routing rules', async () => {
+    await renderCard()
+    expect(container.querySelector('[data-testid="tn-rules-empty"]')).not.toBeNull()
+
+    const minInput = container.querySelector<HTMLInputElement>('[data-setting="minDurationSeconds"]')!
+    await change(minInput, '45')
+    expect(getSettings().minDurationSeconds).toBe(45)
+
+    // Add preset and custom rule.
+    await click(container.querySelector('[data-rule-preset="urgent-failure"]')!)
+    await click(container.querySelector('[data-action="add-rule"]')!)
+    expect(getSettings().rules).toHaveLength(2)
+    expect(container.querySelector('[data-testid="tn-rule-list"]')).not.toBeNull()
+
+    const customId = getSettings().rules[1]!.id
+    await change(container.querySelector<HTMLInputElement>(`[data-rule-name="${customId}"]`)!, 'Prod Docs')
+    await change(container.querySelector<HTMLSelectElement>(`[data-rule-action="${customId}"]`)!, 'toast-only')
+    await change(container.querySelector<HTMLInputElement>(`[data-rule-cwd="${customId}"]`)!, '*/docs/*')
+    await change(container.querySelector<HTMLInputElement>(`[data-rule-keyword="${customId}"]`)!, 'readme')
+    await change(container.querySelector<HTMLInputElement>(`[data-rule-min-sec="${customId}"]`)!, '15')
+    await click(container.querySelector(`[data-rule-kind="${customId}:turn"]`)!)
+    await click(container.querySelector(`[data-rule-toggle="${customId}"]`)!)
+
+    expect(getSettings().rules[1]).toMatchObject({
+      name: 'Prod Docs',
+      enabled: false,
+      action: 'toast-only',
+      cwdPattern: '*/docs/*',
+      keywordPattern: 'readme',
+      minDurationSec: 15,
+      kinds: ['turn'],
+    })
+
+    // Reorder second rule up to first, then delete first preset.
+    await click(container.querySelector(`[data-rule-up="${customId}"]`)!)
+    expect(getSettings().rules[0]!.id).toBe(customId)
+    await click(container.querySelector(`[data-rule-delete="${customId}"]`)!)
+    expect(getSettings().rules).toHaveLength(1)
   })
 })

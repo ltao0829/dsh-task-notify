@@ -14,7 +14,6 @@
  * @module @ltao0829/dsh-task-notify
  */
 
-import { basename } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { registerHostBridge, type ConnectionFetchService } from './host/bridge.ts'
 import {
@@ -31,6 +30,7 @@ import {
   type HostBridgeLang,
   type HostBridgeSettings,
 } from './shared/bridge.ts'
+import { evaluateRules, formatDuration, pathBasename } from './shared/rules.ts'
 
 /** Stable cordis plugin name (matches the cordis.patch.yml insert id). */
 export const name = 'task-notify'
@@ -66,6 +66,8 @@ interface NativeEvent {
   sessionId: string
   /** Best human-readable session label (title, cwd basename, or id). */
   title?: string
+  cwd?: string
+  durationMs?: number
   job?: { kind: string; label: string; status: string }
   message?: string
 }
@@ -102,7 +104,7 @@ interface HostContext {
   effect?(callback: () => void | (() => void | Promise<void>), label?: string): void
 }
 
-const TEMPLATE_PLACEHOLDER = /\{(title|session|kind)\}/g
+const TEMPLATE_PLACEHOLDER = /\{(title|session|kind|cwd|duration)\}/g
 
 /** One-line error message for a notification body. */
 function extractMessage(error: unknown): string {
@@ -131,20 +133,17 @@ export function apply(ctx: Context): void {
   }
 
   const hostCtx = ctx as unknown as HostContext
-  let settings: HostBridgeSettings = { ...DEFAULT_HOST_SETTINGS, mutedSessions: [] }
+  let settings: HostBridgeSettings = { ...DEFAULT_HOST_SETTINGS, mutedSessions: [], rules: [] }
   let lang: HostBridgeLang = 'en'
-  /** Session ids with a live agent turn (no baseline = no completion event). */
-  const running = new Set<string>()
+  /** Session ids with a live agent turn and start timestamps (no baseline = no completion event). */
+  const runningSince = new Map<string, number>()
 
   const sessionTitleOf = (session: NativeSession | undefined): string => {
     const titles = hostCtx.get('sessionTitle')
     const snapshot = session === undefined ? undefined : titles?.get(session)
     if (snapshot !== undefined && snapshot.title !== undefined && snapshot.title !== '') return snapshot.title
-    const cwd = session?.header?.cwd
-    if (typeof cwd === 'string' && cwd !== '') {
-      const base = basename(cwd)
-      if (base !== '') return base
-    }
+    const base = pathBasename(session?.header?.cwd)
+    if (base !== '') return base
     return session?.id ?? ''
   }
 
@@ -175,9 +174,11 @@ export function apply(ctx: Context): void {
     return `${event.title ?? event.sessionId}${message}`
   }
 
-  const templateValue = (part: 'title' | 'session' | 'kind', event: NativeEvent): string => {
+  const templateValue = (part: 'title' | 'session' | 'kind' | 'cwd' | 'duration', event: NativeEvent): string => {
     if (part === 'session') return event.sessionId
     if (part === 'kind') return titleOf(event)
+    if (part === 'cwd') return pathBasename(event.cwd)
+    if (part === 'duration') return formatDuration(event.durationMs)
     if (event.kind === 'job') {
       return event.job?.label === '' || event.job?.label === undefined
         ? (event.job?.kind ?? '')
@@ -187,9 +188,12 @@ export function apply(ctx: Context): void {
   }
 
   const renderTemplate = (template: string, event: NativeEvent): string =>
-    template.replace(TEMPLATE_PLACEHOLDER, (_match, part: 'title' | 'session' | 'kind') => templateValue(part, event))
+    template.replace(
+      TEMPLATE_PLACEHOLDER,
+      (_match, part: 'title' | 'session' | 'kind' | 'cwd' | 'duration') => templateValue(part, event),
+    )
 
-  /** Fire one native notification when host OS delivery is active; failures degrade silently. */
+  /** Fire one native notification when host OS delivery and routing rules allow; failures degrade silently. */
   const fire = (event: NativeEvent): void => {
     const hostNativeAvailable = isSupportedNativePlatform(process.platform)
     if (!shouldHostSendNativeNotification({
@@ -206,7 +210,27 @@ export function apply(ctx: Context): void {
       const failed = event.job?.status === 'failed' || event.job?.status === 'killed'
       if (failed ? !settings.failure : !settings.job) return
     }
-    if (isQuietWindow(settings) || settings.mutedSessions.includes(event.sessionId)) return
+    if (settings.mutedSessions.includes(event.sessionId)) return
+
+    const decision = evaluateRules(
+      {
+        kind: event.kind,
+        sessionId: event.sessionId,
+        title: event.title,
+        cwd: event.cwd,
+        message: event.message,
+        jobKind: event.job?.kind,
+        jobLabel: event.job?.label,
+        jobStatus: event.job?.status,
+        durationMs: event.durationMs,
+      },
+      {
+        minDurationSeconds: settings.minDurationSeconds,
+        rules: settings.rules,
+      },
+    )
+    if (!decision.allow || !decision.os) return
+    if (isQuietWindow(settings) && !decision.bypassQuiet) return
 
     const titleTemplate = settings.templateTitle.trim()
     const bodyTemplate = settings.templateBody.trim()
@@ -219,17 +243,29 @@ export function apply(ctx: Context): void {
     const id = agent.session?.id
     if (id === undefined) return
     if (status === 'running') {
-      running.add(id)
+      if (!runningSince.has(id)) runningSince.set(id, Date.now())
       return
     }
-    if (status === 'idle' && running.delete(id) && !(settings.ignoreSubagents && isSubagentSession(agent.session))) {
-      fire({ kind: 'turn', sessionId: id, title: sessionTitleOf(agent.session) })
+    if (status === 'idle') {
+      const startedAt = runningSince.get(id)
+      if (startedAt === undefined) return
+      runningSince.delete(id)
+      if (!(settings.ignoreSubagents && isSubagentSession(agent.session))) {
+        const durationMs = Math.max(0, Date.now() - startedAt)
+        fire({
+          kind: 'turn',
+          sessionId: id,
+          title: sessionTitleOf(agent.session),
+          cwd: agent.session?.header?.cwd,
+          durationMs,
+        })
+      }
     }
   })
 
   hostCtx.on('agent/disposed', ({ agent }) => {
     const id = agent.session?.id
-    if (id !== undefined) running.delete(id)
+    if (id !== undefined) runningSince.delete(id)
   })
 
   hostCtx.on('agent/error', ({ agent, error }) => {
@@ -239,6 +275,7 @@ export function apply(ctx: Context): void {
       kind: 'failure',
       sessionId: id,
       title: sessionTitleOf(agent.session),
+      cwd: agent.session?.header?.cwd,
       message: extractMessage(error).slice(0, 160),
     })
   })
@@ -250,6 +287,7 @@ export function apply(ctx: Context): void {
       kind: 'job',
       sessionId: event.data.owner ?? session.id ?? '',
       title: sessionTitleOf(session),
+      cwd: session.header?.cwd,
       job: {
         kind: event.data.kind ?? '',
         label: event.data.label ?? '',

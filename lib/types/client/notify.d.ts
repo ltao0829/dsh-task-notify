@@ -28,6 +28,8 @@ export interface ResolvedNotification {
 }
 /** Notification channels and presentation options the watcher may use. */
 export interface NotifyOptions {
+    /** Whether to show an in-page toast (`true` unless explicitly `false`). */
+    toast?: boolean;
     /** Whether to send an OS-level notification (browser Notification or host native). */
     browser: boolean;
     /** Preferred OS notification channel (`auto` deduplicates host vs browser). */

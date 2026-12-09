@@ -5,9 +5,10 @@
  * @module @ltao0829/dsh-task-notify/client/settings
  */
 import { type OsChannelMode } from '../shared/bridge.ts';
+import { type RoutingRule, type RuleAction, type RuleEventKind } from '../shared/rules.ts';
 /** Which sound a reminder plays. */
 export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom';
-export type { OsChannelMode };
+export type { OsChannelMode, RoutingRule, RuleAction, RuleEventKind };
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
 /** When reminders should fire relative to window focus and active session. */
@@ -62,6 +63,10 @@ export interface TaskNotifySettings {
     quietTo: string;
     /** Session ids that never trigger a reminder. */
     mutedSessions: string[];
+    /** Global minimum elapsed turn seconds before triggering a reminder (0 disables). */
+    minDurationSeconds: number;
+    /** Ordered conditional routing rules evaluated top-to-bottom. */
+    rules: RoutingRule[];
 }
 /** Return a fresh copy of the default settings snapshot. */
 export declare function defaultSettings(): TaskNotifySettings;

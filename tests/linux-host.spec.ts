@@ -486,4 +486,71 @@ describe('Linux host notification backend', () => {
     expect(dom.window.document.querySelector('[data-task-notify-toasts]')?.children.length).toBe(1)
     expect(created).toHaveLength(0)
   })
+
+  it('applies host-side minDurationSeconds, cwd rules, quiet bypass on urgent, and {cwd}/{duration} templates', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 9, 2, 23, 30, 0))
+    const host = await setupHost()
+
+    await postSettings(host.route!, {
+      lang: 'zh',
+      settings: {
+        quietEnabled: true,
+        quietFrom: '22:00',
+        quietTo: '08:00',
+        minDurationSeconds: 30,
+        templateTitle: '[{cwd}] {kind}',
+        templateBody: '{title} ({duration})',
+        rules: [
+          { id: 'urgent-prod', name: 'Prod Urgent', enabled: true, kinds: ['failure'], cwdPattern: '*/prod/*', action: 'urgent' },
+          { id: 'toast-only-turn', name: 'Toast only logs', enabled: true, kinds: ['turn'], keywordPattern: 'quiet-os', action: 'toast-only' },
+        ],
+      },
+    })
+
+    // 1. Urgent prod failure bypasses quiet hours and expands {cwd}.
+    const prodSession = { id: 's-prod', header: { cwd: '/srv/prod/payments' } }
+    host.titles.set(prodSession, { title: 'Billing worker' })
+    host.emit('agent/error', { agent: { session: prodSession }, error: new Error('timeout') })
+    expect(spawnCalls).toHaveLength(1)
+    expect(spawnCalls[0].args.slice(-2)).toEqual(['[payments] 任务失败', 'Billing worker ()'])
+
+    // Turn off quiet hours (client always pushes complete settings snapshot).
+    await postSettings(host.route!, {
+      lang: 'zh',
+      settings: {
+        quietEnabled: false,
+        minDurationSeconds: 30,
+        templateTitle: '[{cwd}] {kind}',
+        templateBody: '{title} ({duration})',
+        rules: [
+          { id: 'urgent-prod', name: 'Prod Urgent', enabled: true, kinds: ['failure'], cwdPattern: '*/prod/*', action: 'urgent' },
+          { id: 'toast-only-turn', name: 'Toast only logs', enabled: true, kinds: ['turn'], keywordPattern: 'quiet-os', action: 'toast-only' },
+        ],
+      },
+    })
+
+    // 2. Short 5s turn is suppressed by minDurationSeconds: 30.
+    const devSession = { id: 's-dev', header: { cwd: '/tmp/dev-app' } }
+    host.titles.set(devSession, { title: 'Quick chat' })
+    host.emit('agent/status', { agent: { session: devSession }, status: 'running' })
+    vi.advanceTimersByTime(5_000)
+    host.emit('agent/status', { agent: { session: devSession }, status: 'idle' })
+    expect(spawnCalls).toHaveLength(1)
+
+    // 3. Long 45s turn passes threshold and expands {cwd} and {duration}.
+    host.titles.set(devSession, { title: 'Deep refactor' })
+    host.emit('agent/status', { agent: { session: devSession }, status: 'running' })
+    vi.advanceTimersByTime(45_000)
+    host.emit('agent/status', { agent: { session: devSession }, status: 'idle' })
+    expect(spawnCalls).toHaveLength(2)
+    expect(spawnCalls[1].args.slice(-2)).toEqual(['[dev-app] 任务已完成', 'Deep refactor (45s)'])
+
+    // 4. Matched toast-only rule suppresses Host OS dispatch.
+    host.titles.set(devSession, { title: 'Run quiet-os task' })
+    host.emit('agent/status', { agent: { session: devSession }, status: 'running' })
+    vi.advanceTimersByTime(45_000)
+    host.emit('agent/status', { agent: { session: devSession }, status: 'idle' })
+    expect(spawnCalls).toHaveLength(2)
+  })
 })

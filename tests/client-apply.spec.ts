@@ -28,6 +28,7 @@ function source<T>(initial: T) {
 interface ListRowOpt {
   running: boolean
   displayTitle?: string
+  cwd?: string
   origin?: 'subagent'
   mainView?: number
 }
@@ -42,6 +43,7 @@ function listState(
     byId[id] = {
       id,
       displayTitle: row.displayTitle ?? id,
+      ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
       running: row.running,
       ...(row.origin === undefined ? {} : { origin: row.origin }),
       retainedBy: row.mainView ? { mainView: row.mainView } : {},
@@ -425,6 +427,78 @@ describe('apply(ctx)', () => {
     harness.list.set(listState({ a: { running: false, displayTitle: 'Build' } }))
     expect(toastText()).toContain('Build')
     expect(notifCtor).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
+  it('enforces minDurationSeconds, cwd silent rules, toast-only channel routing, and urgent bypasses', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 9, 2, 23, 30, 0))
+    const notifCtor = vi.fn()
+    vi.stubGlobal('Notification', Object.assign(notifCtor, {
+      permission: 'granted',
+      requestPermission: vi.fn(async () => 'granted'),
+    }))
+
+    setSetting('quietEnabled', true)
+    setSetting('quietFrom', '22:00')
+    setSetting('quietTo', '08:00')
+    setSetting('minDurationSeconds', 30)
+    setSetting('rules', [
+      { id: 'mute-sandbox', name: 'Mute sandbox', enabled: true, cwdPattern: '*/sandbox/*', action: 'silent' },
+      { id: 'toast-only-turn', name: 'Toast only', enabled: true, kinds: ['turn'], cwdPattern: '*/docs/*', action: 'toast-only' },
+      { id: 'urgent-prod', name: 'Prod fail urgent', enabled: true, kinds: ['failure'], cwdPattern: '*/prod/*', action: 'urgent' },
+    ])
+
+    const harness = createHarness()
+    const prodFace = harness.attachFace('prod', null)
+    apply(harness.ctx as never)
+    harness.start()
+
+    // 1. Prod failure matches urgent rule -> breaks through quiet hours + focus suppression.
+    harness.list.set(listState({
+      prod: { running: true, displayTitle: 'Prod Deploy', cwd: '/srv/prod/web', mainView: 1 },
+      sandbox: { running: false, displayTitle: 'Test', cwd: '/tmp/sandbox/a' },
+      docs: { running: false, displayTitle: 'Docs', cwd: '/repo/docs/guide' },
+      app: { running: false, displayTitle: 'App', cwd: '/repo/app' },
+    }))
+    setSetting('focusPolicy', 'unfocused')
+    prodFace.set({ lastAgentError: 'connection refused' })
+    expect(toastText()).toContain('connection refused')
+    expect(notifCtor).toHaveBeenCalledTimes(1)
+
+    // Turn off quiet hours & restore focus always for subsequent turn checks.
+    clearToastsDom()
+    notifCtor.mockClear()
+    setSetting('quietEnabled', false)
+    setSetting('focusPolicy', 'always')
+
+    // 2. Sandbox turn is silently dropped even after 60s.
+    harness.list.set(listState({
+      sandbox: { running: true, displayTitle: 'Sandbox task', cwd: '/tmp/sandbox/a' },
+      docs: { running: true, displayTitle: 'Update docs', cwd: '/repo/docs/guide' },
+      app: { running: true, displayTitle: 'Quick turn', cwd: '/repo/app' },
+    }))
+    vi.advanceTimersByTime(10_000)
+    harness.list.set(listState({
+      sandbox: { running: true, displayTitle: 'Sandbox task', cwd: '/tmp/sandbox/a' },
+      docs: { running: true, displayTitle: 'Update docs', cwd: '/repo/docs/guide' },
+      app: { running: false, displayTitle: 'Quick turn', cwd: '/repo/app' },
+    }))
+    // 10s turn in /repo/app suppressed by minDurationSeconds: 30.
+    expect(toastText()).toBe('')
+
+    vi.advanceTimersByTime(50_000)
+    // Docs matches toast-only -> renders toast without browser Notification.
+    harness.list.set(listState({
+      sandbox: { running: false, displayTitle: 'Sandbox task', cwd: '/tmp/sandbox/a' },
+      docs: { running: false, displayTitle: 'Update docs', cwd: '/repo/docs/guide' },
+      app: { running: false, displayTitle: 'Quick turn', cwd: '/repo/app' },
+    }))
+    expect(toastText()).toContain('Update docs')
+    expect(toastText()).not.toContain('Sandbox task')
+    expect(notifCtor).not.toHaveBeenCalled()
+
+    vi.useRealTimers()
     vi.unstubAllGlobals()
   })
 })

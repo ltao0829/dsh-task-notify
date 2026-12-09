@@ -18,13 +18,14 @@
  * @module @ltao0829/dsh-task-notify/client
  */
 import type { Context } from '@deepseek-ai/cordis';
+import { type RuleDecision } from '../shared/rules.ts';
 import { type NotifyOptions } from './notify.ts';
 import { type TaskNotifySettings } from './settings.ts';
 export type { TaskNotifySettings } from './TaskNotifySettingsCard.tsx';
 /** Services required by this plugin. */
 export declare const inject: string[];
 /** Presentation options derived from the settings snapshot. */
-export declare function optionsFor(cfg: TaskNotifySettings): NotifyOptions;
+export declare function optionsFor(cfg: TaskNotifySettings, decision?: RuleDecision): NotifyOptions;
 /**
  * Register the reminder watcher, title-bar unread badge, and settings page.
  * @param ctx - client root context.

@@ -20,6 +20,7 @@ import {
   shouldClientSendBrowserNotification,
   type OsChannelMode,
 } from '../shared/bridge.ts'
+import { formatDuration, pathBasename } from '../shared/rules.ts'
 import { isSafeSoundUrl, type SoundMode, type ToastPosition } from './settings.ts'
 import type { TaskNotifyTranslate } from './locales.ts'
 import styles from './notify.module.css'
@@ -37,6 +38,8 @@ export interface ResolvedNotification {
 
 /** Notification channels and presentation options the watcher may use. */
 export interface NotifyOptions {
+  /** Whether to show an in-page toast (`true` unless explicitly `false`). */
+  toast?: boolean
   /** Whether to send an OS-level notification (browser Notification or host native). */
   browser: boolean
   /** Preferred OS notification channel (`auto` deduplicates host vs browser). */
@@ -71,7 +74,7 @@ const MAX_TOAST_SECONDS = 15
 const MAX_TOASTS = 4
 
 /** Placeholders a custom template may use; anything else stays literal. */
-const TEMPLATE_PLACEHOLDER = /\{(title|session|kind)\}/g
+const TEMPLATE_PLACEHOLDER = /\{(title|session|kind|cwd|duration)\}/g
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -139,9 +142,15 @@ function bodyOf(event: CompletionEvent, t: TaskNotifyTranslate): string {
  * the most human-readable task label the event carries, `{session}` the raw
  * session id.
  */
-function templateValue(part: 'title' | 'session' | 'kind', event: CompletionEvent, t: TaskNotifyTranslate): string {
+function templateValue(
+  part: 'title' | 'session' | 'kind' | 'cwd' | 'duration',
+  event: CompletionEvent,
+  t: TaskNotifyTranslate,
+): string {
   if (part === 'session') return event.sessionId
   if (part === 'kind') return titleOf(event, t)
+  if (part === 'cwd') return pathBasename(event.cwd)
+  if (part === 'duration') return event.kind === 'turn' ? formatDuration(event.durationMs) : ''
   if (event.kind === 'job') return event.job.label === '' ? event.job.kind : event.job.label
   return event.title ?? event.sessionId
 }
@@ -152,7 +161,10 @@ function templateValue(part: 'title' | 'session' | 'kind', event: CompletionEven
  * (`{bogus}`) are left as written rather than silently dropped.
  */
 function renderTemplate(template: string, event: CompletionEvent, t: TaskNotifyTranslate): string {
-  return template.replace(TEMPLATE_PLACEHOLDER, (_, part: 'title' | 'session' | 'kind') => templateValue(part, event, t))
+  return template.replace(
+    TEMPLATE_PLACEHOLDER,
+    (_, part: 'title' | 'session' | 'kind' | 'cwd' | 'duration') => templateValue(part, event, t),
+  )
 }
 
 /** Human label for a pending-interaction kind. */
@@ -179,7 +191,9 @@ export function resolveNotification(
 /** Fire every enabled channel for one completion event. */
 export function notifyEvent(event: CompletionEvent, options: NotifyOptions, t: TaskNotifyTranslate): void {
   const resolved = resolveNotification(event, options, t)
-  showToast(resolved, options.toastSeconds, options.toastPosition ?? 'bottom-right', t('toast.close'))
+  if (options.toast !== false) {
+    showToast(resolved, options.toastSeconds, options.toastPosition ?? 'bottom-right', t('toast.close'))
+  }
   if (options.browser) showBrowserNotification(resolved, options)
   if (options.sound !== 'off') playSound(options.sound, options.volume ?? 1, options.soundUrl ?? '')
 }

@@ -16,6 +16,14 @@ import {
 } from './host-bridge.ts'
 import type { SettingsCardKey, TaskNotifyTranslate } from './locales.ts'
 import {
+  clampMinDurationSeconds,
+  createPresetRule,
+  MAX_MIN_DURATION_SECONDS,
+  MAX_ROUTING_RULES,
+  MAX_RULE_DURATION_SECONDS,
+  type RulePresetId,
+} from '../shared/rules.ts'
+import {
   exportSettingsJson,
   getSettings,
   importSettingsJson,
@@ -26,6 +34,9 @@ import {
   subscribeSettings,
   type FocusPolicy,
   type OsChannelMode,
+  type RoutingRule,
+  type RuleAction,
+  type RuleEventKind,
   type SettingsImportErrorCode,
   type SoundMode,
   type TaskNotifySettings,
@@ -104,7 +115,21 @@ const OS_CHANNEL_OPTIONS: ReadonlyArray<{ value: OsChannelMode; label: SettingsC
   { value: 'browser', label: 'settings.osChannelBrowser' },
 ]
 
-const PLACEHOLDERS = ['{title}', '{session}', '{kind}'] as const
+const PLACEHOLDERS = ['{title}', '{session}', '{kind}', '{cwd}', '{duration}'] as const
+
+const RULE_KIND_OPTIONS: ReadonlyArray<{ value: RuleEventKind; label: SettingsCardKey }> = [
+  { value: 'turn', label: 'settings.ruleKindTurn' },
+  { value: 'job', label: 'settings.ruleKindJob' },
+  { value: 'review', label: 'settings.ruleKindReview' },
+  { value: 'failure', label: 'settings.ruleKindFailure' },
+]
+
+const RULE_ACTION_OPTIONS: ReadonlyArray<{ value: RuleAction; label: SettingsCardKey }> = [
+  { value: 'silent', label: 'settings.ruleActionSilent' },
+  { value: 'toast-only', label: 'settings.ruleActionToastOnly' },
+  { value: 'standard', label: 'settings.ruleActionStandard' },
+  { value: 'urgent', label: 'settings.ruleActionUrgent' },
+]
 
 const MIN_SECONDS = 3
 const MAX_SECONDS = 15
@@ -247,7 +272,13 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
         : { tone: 'muted' as const, label: t('settings.permUnsupported') }
 
   const preview = resolveNotification(
-    { kind: 'turn', sessionId: 'sess-demo', title: t('settings.previewSampleTitle') },
+    {
+      kind: 'turn',
+      sessionId: 'sess-demo',
+      title: t('settings.previewSampleTitle'),
+      cwd: '/workspace/dsh-app',
+      durationMs: 42_000,
+    },
     { templateTitle: settings.templateTitle, templateBody: settings.templateBody },
     t,
   )
@@ -264,6 +295,60 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
       : [...settings.mutedSessions, id]
     setSetting('mutedSessions', next)
     setMutedDraft(next.join('\n'))
+  }
+
+  const updateRule = (id: string, patch: Partial<RoutingRule>): void => {
+    setSetting(
+      'rules',
+      settings.rules.map((rule) => (rule.id === id ? { ...rule, ...patch } : rule)),
+    )
+  }
+
+  const toggleRuleKind = (rule: RoutingRule, kind: RuleEventKind): void => {
+    const current = rule.kinds ?? []
+    const next = current.includes(kind)
+      ? current.filter((item) => item !== kind)
+      : [...current, kind]
+    updateRule(rule.id, { kinds: next.length === 0 || next.length === RULE_KIND_OPTIONS.length ? undefined : next })
+  }
+
+  const moveRule = (index: number, delta: -1 | 1): void => {
+    const target = index + delta
+    if (target < 0 || target >= settings.rules.length) return
+    const next = [...settings.rules]
+    const [item] = next.splice(index, 1)
+    if (item === undefined) return
+    next.splice(target, 0, item)
+    setSetting('rules', next)
+  }
+
+  const removeRule = (id: string): void => {
+    setSetting('rules', settings.rules.filter((rule) => rule.id !== id))
+  }
+
+  const addCustomRule = (): void => {
+    if (settings.rules.length >= MAX_ROUTING_RULES) return
+    const existing = new Set(settings.rules.map((r) => r.id))
+    let seq = settings.rules.length + 1
+    while (existing.has(`rule-${seq}`)) seq++
+    setSetting('rules', [
+      ...settings.rules,
+      { id: `rule-${seq}`, name: '', enabled: true, action: 'standard' },
+    ])
+  }
+
+  const addPresetRule = (preset: RulePresetId): void => {
+    if (settings.rules.length >= MAX_ROUTING_RULES) return
+    const labelKey = preset === 'urgent-failure'
+      ? 'settings.rulePresetUrgentFailure'
+      : preset === 'error-keywords'
+        ? 'settings.rulePresetErrorKeywords'
+        : 'settings.rulePresetQuietSandbox'
+    const label = t(labelKey).replace(/^\+\s*/, '')
+    setSetting('rules', [
+      ...settings.rules,
+      createPresetRule(preset, settings.rules.map((r) => r.id), label),
+    ])
   }
 
   const insertPlaceholder = (token: string): void => {
@@ -426,6 +511,200 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
             onToggle={(on) => setSetting(row.key, on)}
           />
         ))}
+      </Card>
+
+      <Card title={t('settings.group.rules')} disabled={!settings.enabled}>
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <label className={styles.label} htmlFor="tn-min-duration">{t('settings.minDuration')}</label>
+              <span className={styles.hint}>{t('settings.minDurationHint')}</span>
+            </span>
+            <input
+              id="tn-min-duration"
+              type="number"
+              data-setting="minDurationSeconds"
+              className={`${styles.input} ${styles.numberInput}`}
+              min={0}
+              max={MAX_MIN_DURATION_SECONDS}
+              step={1}
+              value={settings.minDurationSeconds}
+              onChange={(event) => {
+                if (event.target.value === '') return
+                const parsed = Number(event.target.value)
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_MIN_DURATION_SECONDS) {
+                  setSetting('minDurationSeconds', Math.round(parsed))
+                }
+              }}
+              onBlur={(event) => setSetting('minDurationSeconds', clampMinDurationSeconds(Number(event.target.value)))}
+            />
+          </div>
+        </div>
+
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <span className={styles.label}>{t('settings.rulesTitle')}</span>
+              <span className={styles.hint}>{t('settings.rulesHint')}</span>
+            </span>
+          </div>
+          <div className={styles.chips}>
+            <button
+              type="button"
+              className={styles.btn}
+              data-action="add-rule"
+              onClick={addCustomRule}
+            >
+              {t('settings.ruleAdd')}
+            </button>
+            <button
+              type="button"
+              className={styles.chipBtn}
+              data-rule-preset="urgent-failure"
+              onClick={() => addPresetRule('urgent-failure')}
+            >
+              {t('settings.rulePresetUrgentFailure')}
+            </button>
+            <button
+              type="button"
+              className={styles.chipBtn}
+              data-rule-preset="error-keywords"
+              onClick={() => addPresetRule('error-keywords')}
+            >
+              {t('settings.rulePresetErrorKeywords')}
+            </button>
+            <button
+              type="button"
+              className={styles.chipBtn}
+              data-rule-preset="quiet-sandbox"
+              onClick={() => addPresetRule('quiet-sandbox')}
+            >
+              {t('settings.rulePresetQuietSandbox')}
+            </button>
+          </div>
+
+          {settings.rules.length === 0 ? (
+            <span className={styles.hint} data-testid="tn-rules-empty">{t('settings.rulesEmpty')}</span>
+          ) : (
+            <div className={styles.ruleList} data-testid="tn-rule-list">
+              {settings.rules.map((rule, index) => (
+                <div key={rule.id} className={styles.ruleItem} data-rule-item={rule.id}>
+                  <div className={styles.ruleHead}>
+                    <input
+                      type="checkbox"
+                      className={styles.switch}
+                      data-rule-toggle={rule.id}
+                      aria-label={rule.name || rule.id}
+                      checked={rule.enabled}
+                      onChange={(event) => updateRule(rule.id, { enabled: event.target.checked })}
+                    />
+                    <input
+                      type="text"
+                      className={`${styles.input} ${styles.ruleName}`}
+                      data-rule-name={rule.id}
+                      value={rule.name}
+                      placeholder={t('settings.ruleNamePlaceholder')}
+                      onChange={(event) => updateRule(rule.id, { name: event.target.value })}
+                    />
+                    <select
+                      className={styles.select}
+                      data-rule-action={rule.id}
+                      aria-label={t('settings.ruleAction')}
+                      value={rule.action}
+                      onChange={(event) => updateRule(rule.id, { action: event.target.value as RuleAction })}
+                    >
+                      {RULE_ACTION_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{t(opt.label)}</option>
+                      ))}
+                    </select>
+                    <div className={styles.ruleActions}>
+                      <button
+                        type="button"
+                        className={styles.btn}
+                        data-rule-up={rule.id}
+                        disabled={index === 0}
+                        aria-label={t('settings.ruleMoveUp')}
+                        onClick={() => moveRule(index, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.btn}
+                        data-rule-down={rule.id}
+                        disabled={index === settings.rules.length - 1}
+                        aria-label={t('settings.ruleMoveDown')}
+                        onClick={() => moveRule(index, 1)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.btn}
+                        data-rule-delete={rule.id}
+                        onClick={() => removeRule(rule.id)}
+                      >
+                        {t('settings.ruleDelete')}
+                      </button>
+                    </div>
+                  </div>
+                  <div className={styles.chips}>
+                    <span className={styles.hint}>{t('settings.ruleKinds')}</span>
+                    {RULE_KIND_OPTIONS.map((opt) => {
+                      const pressed = rule.kinds?.includes(opt.value) === true
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`${styles.chipBtn} ${styles.ruleKindChip}`}
+                          data-rule-kind={`${rule.id}:${opt.value}`}
+                          aria-pressed={pressed}
+                          onClick={() => toggleRuleKind(rule, opt.value)}
+                        >
+                          {t(opt.label)}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <div className={styles.ruleGrid}>
+                    <input
+                      type="text"
+                      className={styles.input}
+                      data-rule-cwd={rule.id}
+                      value={rule.cwdPattern ?? ''}
+                      placeholder={t('settings.ruleCwdPlaceholder')}
+                      onChange={(event) => updateRule(rule.id, { cwdPattern: event.target.value })}
+                    />
+                    <input
+                      type="text"
+                      className={styles.input}
+                      data-rule-keyword={rule.id}
+                      value={rule.keywordPattern ?? ''}
+                      placeholder={t('settings.ruleKeywordPlaceholder')}
+                      onChange={(event) => updateRule(rule.id, { keywordPattern: event.target.value })}
+                    />
+                    <input
+                      type="number"
+                      className={`${styles.input} ${styles.numberInput}`}
+                      data-rule-min-sec={rule.id}
+                      min={0}
+                      max={MAX_RULE_DURATION_SECONDS}
+                      step={1}
+                      value={rule.minDurationSec ?? ''}
+                      placeholder={t('settings.ruleMinSec')}
+                      onChange={(event) => {
+                        const raw = event.target.value
+                        updateRule(rule.id, {
+                          minDurationSec: raw === '' ? undefined : clampMinDurationSeconds(Number(raw), MAX_RULE_DURATION_SECONDS),
+                        })
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </Card>
 
       <Card title={t('settings.group.channels')} disabled={!settings.enabled}>

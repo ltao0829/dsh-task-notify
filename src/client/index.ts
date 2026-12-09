@@ -30,7 +30,8 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import { diffCompletions, toSnapshotView, type SnapshotView } from '../detect.ts'
+import { diffCompletions, toSnapshotView, type CompletionEvent, type SnapshotView } from '../detect.ts'
+import { evaluateRules, type RuleDecision } from '../shared/rules.ts'
 import { getHostBridgeStatus, probeHostBridge, pushSettingsToHost } from './host-bridge.ts'
 import { ensureAudioUnlock, notifyEvent, type NotifyOptions } from './notify.ts'
 import { NS, en, zh } from './locales.ts'
@@ -46,12 +47,13 @@ export const inject = ['slots', 'locale', 'sessions', 'uiSession', 'jobs']
 const FAILURE_COALESCE_MS = 1500
 
 /** Presentation options derived from the settings snapshot. */
-export function optionsFor(cfg: TaskNotifySettings): NotifyOptions {
+export function optionsFor(cfg: TaskNotifySettings, decision?: RuleDecision): NotifyOptions {
   return {
-    browser: cfg.browser,
+    toast: decision?.toast ?? true,
+    browser: cfg.browser && (decision?.os ?? true),
     osChannel: cfg.osChannel,
     hostNativeAvailable: getHostBridgeStatus()?.hostNativeAvailable === true,
-    sound: cfg.soundMode,
+    sound: (decision?.sound ?? true) ? cfg.soundMode : 'off',
     soundUrl: cfg.soundUrl,
     volume: cfg.volume,
     toastPosition: cfg.toastPosition,
@@ -61,9 +63,24 @@ export function optionsFor(cfg: TaskNotifySettings): NotifyOptions {
   }
 }
 
-/** Whether a reminder for this session is suppressed by quiet hours or session mute. */
-function suppressed(cfg: TaskNotifySettings, sessionId: string): boolean {
-  return isQuietTime(cfg) || cfg.mutedSessions.includes(sessionId)
+/** Build a rule-engine event input from a CompletionEvent. */
+function toRuleInput(event: CompletionEvent) {
+  return {
+    kind: event.kind,
+    sessionId: event.sessionId,
+    title: event.kind === 'job' ? undefined : event.title,
+    cwd: event.cwd,
+    message: event.kind === 'failure' ? event.message : undefined,
+    jobKind: event.kind === 'job' ? event.job.kind : undefined,
+    jobLabel: event.kind === 'job' ? event.job.label : undefined,
+    jobStatus: event.kind === 'job' ? event.job.status : undefined,
+    durationMs: event.kind === 'turn' ? event.durationMs : undefined,
+  }
+}
+
+/** Whether a reminder is muted for this session. */
+function isMutedSession(cfg: TaskNotifySettings, sessionId: string): boolean {
+  return cfg.mutedSessions.includes(sessionId)
 }
 
 /** Whether the browser window/tab is currently visible and focused. */
@@ -144,6 +161,7 @@ export function apply(ctx: Context): void {
   }
 
   const recentFailureAt = new Map<string, number>()
+  const runningSince = new Map<string, number>()
   const unfocusedFinishedIds = new Set<string>()
   let latestSnapshot: SnapshotView | null = null
   let titleSyncing = false
@@ -240,15 +258,29 @@ export function apply(ctx: Context): void {
         if (!cfg.enabled || !cfg.failure) return
         const row = sessions.list.getSnapshot().byId[id as SessionKey]
         if (cfg.ignoreSubagents && row?.origin === 'subagent') return
-        if (suppressed(cfg, id)) return
+        if (isMutedSession(cfg, id)) return
+        const title = row?.displayTitle ?? id
+        const cwd = row?.cwd
+        const failureEvent: CompletionEvent = {
+          kind: 'failure',
+          sessionId: id,
+          title,
+          ...(typeof cwd === 'string' && cwd !== '' ? { cwd } : {}),
+          message: error,
+        }
+        const decision = evaluateRules(toRuleInput(failureEvent), {
+          minDurationSeconds: cfg.minDurationSeconds,
+          rules: cfg.rules,
+        })
+        if (!decision.allow) return
+        if (isQuietTime(cfg) && !decision.bypassQuiet) return
         const isMain = (row?.retainedBy?.mainView ?? 0) > 0
         if (!isWindowFocused()) {
           unfocusedFinishedIds.add(id)
           syncTitleBadge()
         }
-        if (suppressedByFocus(cfg, isMain)) return
-        const title = row?.displayTitle ?? id
-        notifyEvent({ kind: 'failure', sessionId: id, title, message: error }, optionsFor(cfg), t)
+        if (!decision.bypassFocus && suppressedByFocus(cfg, isMain)) return
+        notifyEvent(failureEvent, optionsFor(cfg, decision), t)
       }
       errorUnsubs.set(id, face.subscribe(onSnapshot))
       onSnapshot()
@@ -266,14 +298,19 @@ export function apply(ctx: Context): void {
 
     const inList = new Set<string>(Object.keys(list.byId))
     for (const id of activeSessions) if (!inList.has(id)) activeSessions.delete(id)
+    for (const id of runningSince.keys()) if (!inList.has(id)) runningSince.delete(id)
 
+    const now = Date.now()
     const statusRunning = new Map<string, boolean>()
     for (const [id, value] of status) {
       if (value.running !== undefined) statusRunning.set(id, value.running)
     }
     for (const id of inList) {
       const running = statusRunning.get(id) ?? list.byId[id as SessionKey]?.running ?? false
-      if (running) activeSessions.add(id)
+      if (running) {
+        activeSessions.add(id)
+        if (!runningSince.has(id)) runningSince.set(id, now)
+      }
     }
 
     syncJobWatchers(cfg.allSessions ? inList : activeSessions)
@@ -301,17 +338,30 @@ export function apply(ctx: Context): void {
     const events = diffCompletions(prev, next)
     prev = next
 
+    for (const [id, row] of Object.entries(next.sessions)) {
+      if (!row.running && events.every((event) => !(event.kind === 'turn' && event.sessionId === id))) {
+        runningSince.delete(id)
+      }
+    }
+
     if (events.length === 0) {
       syncTitleBadge()
       return
     }
 
     const focused = isWindowFocused()
-    const now = Date.now()
     for (const event of events) {
       const row = next.sessions[event.sessionId]
       const isSubagent = row?.isSubagent === true
       const isMain = row?.isMainView === true
+
+      if (event.kind === 'turn') {
+        const startedAt = runningSince.get(event.sessionId)
+        runningSince.delete(event.sessionId)
+        if (startedAt !== undefined) {
+          event.durationMs = Math.max(0, now - startedAt)
+        }
+      }
 
       if (event.kind !== 'job' && cfg.ignoreSubagents && isSubagent) continue
 
@@ -319,10 +369,6 @@ export function apply(ctx: Context): void {
         const failedRecently = now - (recentFailureAt.get(event.sessionId) ?? -Infinity) <= FAILURE_COALESCE_MS
         const liveError = sessions.binding(event.sessionId as SessionKey)?.session.getSnapshot().lastAgentError
         if (failedRecently || (liveError !== undefined && liveError !== null)) continue
-      }
-
-      if (!focused && !suppressed(cfg, event.sessionId) && (event.kind === 'turn' || event.kind === 'review')) {
-        unfocusedFinishedIds.add(event.sessionId)
       }
 
       if (!cfg.enabled) continue
@@ -334,9 +380,21 @@ export function apply(ctx: Context): void {
         if (failed && !cfg.failure) continue
         if (!failed && !cfg.job) continue
       }
-      if (suppressed(cfg, event.sessionId)) continue
-      if (suppressedByFocus(cfg, isMain)) continue
-      notifyEvent(event, optionsFor(cfg), t)
+      if (isMutedSession(cfg, event.sessionId)) continue
+
+      const decision = evaluateRules(toRuleInput(event), {
+        minDurationSeconds: cfg.minDurationSeconds,
+        rules: cfg.rules,
+      })
+      if (!decision.allow) continue
+      if (isQuietTime(cfg) && !decision.bypassQuiet) continue
+
+      if (!focused && (event.kind === 'turn' || event.kind === 'review')) {
+        unfocusedFinishedIds.add(event.sessionId)
+      }
+
+      if (!decision.bypassFocus && suppressedByFocus(cfg, isMain)) continue
+      notifyEvent(event, optionsFor(cfg, decision), t)
     }
 
     syncTitleBadge()
@@ -429,6 +487,7 @@ export function apply(ctx: Context): void {
       errorSeen.clear()
       unfocusedFinishedIds.clear()
       recentFailureAt.clear()
+      runningSince.clear()
     }
   }, 'task-notify: watcher')
 }

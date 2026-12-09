@@ -6,6 +6,7 @@
  * `lib/client.js` bundle it without introducing extra runtime externals.
  * @module @ltao0829/dsh-task-notify/shared/bridge
  */
+import { type RoutingRule } from './rules.ts';
 /** Exact `/api/*` endpoints mounted by the host bridge on `connection.fetch`. */
 export declare const BRIDGE_STATUS_PATH = "/api/task-notify/status";
 export declare const BRIDGE_SETTINGS_PATH = "/api/task-notify/settings";
@@ -45,6 +46,8 @@ export interface HostBridgeSettings {
     templateTitle: string;
     templateBody: string;
     mutedSessions: string[];
+    minDurationSeconds: number;
+    rules: RoutingRule[];
 }
 export declare const DEFAULT_HOST_SETTINGS: HostBridgeSettings;
 /** Parse a `HH:MM` clock string into minutes since midnight, or `null` when malformed. */

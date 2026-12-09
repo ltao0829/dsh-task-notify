@@ -49,6 +49,8 @@ describe('task-notify settings store', () => {
       quietFrom: '22:00',
       quietTo: '08:00',
       mutedSessions: [],
+      minDurationSeconds: 0,
+      rules: [],
     } satisfies TaskNotifySettings)
   })
 
@@ -76,6 +78,30 @@ describe('task-notify settings store', () => {
     globalThis.localStorage!.setItem('dsh.taskNotify.v3', JSON.stringify({ osChannel: 'unknown-mode' }))
     const { getSettings } = await import('../src/client/settings.ts')
     expect(getSettings().osChannel).toBe('auto')
+  })
+
+  it('persists, clamps, and exports/imports minDurationSeconds and routing rules', async () => {
+    const { exportSettingsJson, getSettings, importSettingsJson, resetSettings, setSettings } = await import('../src/client/settings.ts')
+    setSettings({
+      minDurationSeconds: 99999,
+      rules: [
+        { id: 'r1', name: 'Prod', enabled: true, kinds: ['failure'], cwdPattern: '*/prod/*', action: 'urgent' },
+      ],
+    })
+    expect(getSettings().minDurationSeconds).toBe(3600)
+    expect(getSettings().rules).toHaveLength(1)
+
+    const exported = exportSettingsJson()
+    resetSettings()
+    expect(getSettings().minDurationSeconds).toBe(0)
+    expect(getSettings().rules).toEqual([])
+
+    const res = importSettingsJson(exported)
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.settings.minDurationSeconds).toBe(3600)
+      expect(res.settings.rules[0]).toMatchObject({ id: 'r1', cwdPattern: '*/prod/*', action: 'urgent' })
+    }
   })
 
   it('migrates the v2 record: toggles kept, the sound boolean becomes its mode, v2 key retired', async () => {

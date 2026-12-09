@@ -24,6 +24,7 @@ export interface PendingView {
 export interface SessionRowView {
     running: boolean;
     title?: string;
+    cwd?: string;
     pending?: PendingView;
     /** Whether this session is a child subagent session. */
     isSubagent?: boolean;
@@ -50,19 +51,24 @@ export type CompletionEvent = {
     kind: 'turn';
     sessionId: string;
     title?: string;
+    cwd?: string;
+    durationMs?: number;
 } | {
     kind: 'job';
     sessionId: string;
+    cwd?: string;
     job: JobRowView;
 } | {
     kind: 'review';
     sessionId: string;
     pending: string;
     title?: string;
+    cwd?: string;
 } | {
     kind: 'failure';
     sessionId: string;
     title?: string;
+    cwd?: string;
     message: string;
 };
 /**
