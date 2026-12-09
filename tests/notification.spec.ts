@@ -20,9 +20,13 @@ class MockNotification {
   static instances: MockNotification[] = []
   title: string
   body: string
+  tag?: string
+  onclick: (() => void) | null = null
+  close = vi.fn()
   constructor(title: string, options?: NotificationOptions) {
     this.title = title
     this.body = options?.body ?? ''
+    this.tag = options?.tag
     MockNotification.instances.push(this)
   }
 }
@@ -40,13 +44,47 @@ class MockAudio {
   }
 }
 
+class MockAudioContext {
+  static instances: MockAudioContext[] = []
+  state: AudioContextState = 'running'
+  currentTime = 0
+  destination = {} as AudioDestinationNode
+  oscillators: Array<{ frequency: { value: number }; start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }> = []
+  resume = vi.fn(async () => { this.state = 'running' })
+  createGain() {
+    return {
+      gain: {
+        setValueAtTime: vi.fn(),
+        exponentialRampToValueAtTime: vi.fn(),
+      },
+      connect: vi.fn(),
+    }
+  }
+  createOscillator() {
+    const osc = {
+      type: 'sine' as OscillatorType,
+      frequency: { value: 0 },
+      connect: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+    }
+    this.oscillators.push(osc)
+    return osc
+  }
+  constructor() {
+    MockAudioContext.instances.push(this)
+  }
+}
+
 beforeEach(() => {
   vi.resetModules()
   vi.useRealTimers()
   vi.unstubAllGlobals()
   MockNotification.instances = []
   MockNotification.permission = 'granted'
+  MockNotification.requestPermission.mockClear()
   MockAudio.instances = []
+  MockAudioContext.instances = []
   // @ts-expect-error installing a test double for the browser Notification API
   globalThis.Notification = MockNotification
   document.body.innerHTML = ''
@@ -60,14 +98,39 @@ const toastHost = (): HTMLElement => {
 }
 
 describe('notifyEvent', () => {
-  it('shows a toast with title and body', async () => {
+  it('shows a toast with tone, icon, title, body, and close button', async () => {
     const { notifyEvent } = await import('../src/client/notify.ts')
     notifyEvent({ kind: 'turn', sessionId: 's1', title: 'Build feature' }, base, t)
+    const toast = toastHost().querySelector('[role="status"]')!
+    expect(toast.getAttribute('data-tone')).toBe('success')
+    expect(toast.querySelector('svg')).not.toBeNull()
+    expect(toast.querySelector('button[aria-label="关闭提醒"]')).not.toBeNull()
     expect(toastHost().textContent).toContain('任务已完成')
     expect(toastHost().textContent).toContain('Build feature')
   })
 
-  it('sends a browser notification when enabled and granted', async () => {
+  it('assigns distinct severity tones for review, failure, and completed/failed jobs', async () => {
+    const { notifyEvent } = await import('../src/client/notify.ts')
+    notifyEvent({ kind: 'review', sessionId: 's1', pending: 'approval', title: 'Deploy' }, base, t)
+    notifyEvent({ kind: 'failure', sessionId: 's1', title: 'Deploy', message: 'boom' }, base, t)
+    notifyEvent({ kind: 'job', sessionId: 's1', job: { id: 'j1', kind: 'pwsh', label: 'test', status: 'completed' } }, base, t)
+    notifyEvent({ kind: 'job', sessionId: 's1', job: { id: 'j2', kind: 'pwsh', label: 'lint', status: 'failed' } }, base, t)
+    const tones = [...toastHost().querySelectorAll('[role="status"]')].map((el) => el.getAttribute('data-tone'))
+    expect(tones).toEqual(['warning', 'error', 'info', 'error'])
+  })
+
+  it('caps the stack at 4 toasts and drops the oldest cleanly', async () => {
+    const { notifyEvent } = await import('../src/client/notify.ts')
+    for (let i = 1; i <= 5; i++) {
+      notifyEvent({ kind: 'turn', sessionId: `s${i}`, title: `Task ${i}` }, base, t)
+    }
+    expect(toastHost().children).toHaveLength(4)
+    expect(toastHost().textContent).not.toContain('Task 1')
+    expect(toastHost().textContent).toContain('Task 5')
+  })
+
+  it('sends a browser notification with tag and focuses window on click', async () => {
+    const focusSpy = vi.spyOn(window, 'focus').mockImplementation(() => {})
     const { notifyEvent } = await import('../src/client/notify.ts')
     notifyEvent(
       { kind: 'job', sessionId: 's1', job: { id: 'pwsh-1', kind: 'pwsh', label: 'deploy', status: 'completed' } },
@@ -75,8 +138,13 @@ describe('notifyEvent', () => {
       t,
     )
     expect(MockNotification.instances).toHaveLength(1)
-    expect(MockNotification.instances[0].title).toBe('后台任务已完成')
-    expect(MockNotification.instances[0].body).toContain('deploy')
+    expect(MockNotification.instances[0]!.title).toBe('后台任务已完成')
+    expect(MockNotification.instances[0]!.body).toContain('deploy')
+    expect(MockNotification.instances[0]!.tag).toBe('dsh-task-notify:s1:job')
+    MockNotification.instances[0]!.onclick?.()
+    expect(focusSpy).toHaveBeenCalledTimes(1)
+    expect(MockNotification.instances[0]!.close).toHaveBeenCalledTimes(1)
+    focusSpy.mockRestore()
   })
 
   it('skips browser notification when permission is denied', async () => {
@@ -106,7 +174,9 @@ describe('notifyEvent', () => {
   it('labels known review kinds in the body', async () => {
     const { notifyEvent } = await import('../src/client/notify.ts')
     notifyEvent({ kind: 'review', sessionId: 's1', pending: 'approval', title: 'Deploy' }, base, t)
+    notifyEvent({ kind: 'review', sessionId: 's2', pending: 'plan-review', title: 'Plan' }, base, t)
     expect(toastHost().textContent).toContain('操作审批')
+    expect(toastHost().textContent).toContain('计划评审')
   })
 
   it('falls back to the wire word for an unknown review kind', async () => {
@@ -181,7 +251,7 @@ describe('custom templates', () => {
   })
 })
 
-describe('toast placement and duration', () => {
+describe('toast placement, duration, hover pause, and dismissal', () => {
   it('docks the toast column to the configured corner', async () => {
     const { notifyEvent } = await import('../src/client/notify.ts')
     notifyEvent({ kind: 'turn', sessionId: 's1' }, { ...base, toastPosition: 'top-left' }, t)
@@ -212,6 +282,34 @@ describe('toast placement and duration', () => {
     expect(toastHost().children).toHaveLength(0)
   })
 
+  it('pauses auto-dismiss while hovered and resumes on mouseleave', async () => {
+    vi.useFakeTimers()
+    const { notifyEvent } = await import('../src/client/notify.ts')
+    notifyEvent({ kind: 'turn', sessionId: 's1' }, { ...base, toastSeconds: 4 }, t)
+    const toast = toastHost().querySelector('[role="status"]')!
+    vi.advanceTimersByTime(2000)
+    toast.dispatchEvent(new MouseEvent('mouseenter'))
+    vi.advanceTimersByTime(10_000)
+    expect(toastHost().children).toHaveLength(1)
+    toast.dispatchEvent(new MouseEvent('mouseleave'))
+    vi.advanceTimersByTime(1999)
+    expect(toastHost().children).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(toastHost().children).toHaveLength(0)
+  })
+
+  it('dismisses immediately when the close button is clicked and clears via clearToasts', async () => {
+    const { clearToasts, notifyEvent } = await import('../src/client/notify.ts')
+    notifyEvent({ kind: 'turn', sessionId: 's1', title: 'One' }, base, t)
+    notifyEvent({ kind: 'turn', sessionId: 's2', title: 'Two' }, base, t)
+    expect(toastHost().children).toHaveLength(2)
+    const closeBtn = toastHost().querySelector<HTMLButtonElement>('button[aria-label="关闭提醒"]')!
+    closeBtn.click()
+    expect(toastHost().children).toHaveLength(1)
+    clearToasts()
+    expect(document.querySelector('[data-task-notify-toasts]')).toBeNull()
+  })
+
   it('clamps out-of-range durations to the 3–15 second band', async () => {
     vi.useFakeTimers()
     const { notifyEvent } = await import('../src/client/notify.ts')
@@ -233,7 +331,7 @@ describe('toast placement and duration', () => {
   })
 })
 
-describe('sound modes', () => {
+describe('sound modes, preview, and unlock', () => {
   it('plays a custom sound through an Audio element with clamped volume', async () => {
     vi.stubGlobal('Audio', MockAudio)
     const { notifyEvent } = await import('../src/client/notify.ts')
@@ -243,17 +341,19 @@ describe('sound modes', () => {
       t,
     )
     expect(MockAudio.instances).toHaveLength(1)
-    expect(MockAudio.instances[0].src).toBe('https://example.com/ding.mp3')
-    expect(MockAudio.instances[0].volume).toBe(1)
+    expect(MockAudio.instances[0]!.src).toBe('https://example.com/ding.mp3')
+    expect(MockAudio.instances[0]!.volume).toBe(1)
   })
 
-  it('falls back to the built-in tone when the custom URL is empty', async () => {
+  it('falls back to built-in tone when custom URL is empty or unsafe', async () => {
     vi.stubGlobal('Audio', MockAudio)
+    vi.stubGlobal('AudioContext', MockAudioContext)
     const { notifyEvent } = await import('../src/client/notify.ts')
-    expect(() =>
-      notifyEvent({ kind: 'turn', sessionId: 's1' }, { ...base, sound: 'custom', soundUrl: '   ', volume: 0.5 }, t),
-    ).not.toThrow()
+    notifyEvent({ kind: 'turn', sessionId: 's1' }, { ...base, sound: 'custom', soundUrl: '   ', volume: 0.5 }, t)
+    notifyEvent({ kind: 'turn', sessionId: 's2' }, { ...base, sound: 'custom', soundUrl: 'javascript:alert(1)', volume: 0.5 }, t)
+    await Promise.resolve()
     expect(MockAudio.instances).toHaveLength(0)
+    expect(MockAudioContext.instances.length).toBeGreaterThan(0)
   })
 
   it('clamps negative volume to silence and junk volume to full', async () => {
@@ -266,6 +366,21 @@ describe('sound modes', () => {
       t,
     )
     expect(MockAudio.instances.map((audio) => audio.volume)).toEqual([0, 1])
+  })
+
+  it('plays single, double, and 3-note chime tones via Web Audio API', async () => {
+    vi.stubGlobal('AudioContext', MockAudioContext)
+    const { previewSound } = await import('../src/client/notify.ts')
+    previewSound('chime', 0.8, '')
+    await Promise.resolve()
+    expect(MockAudioContext.instances).toHaveLength(1)
+    expect(MockAudioContext.instances[0]!.oscillators.map((o) => o.frequency.value)).toEqual([523.25, 659.25, 783.99])
+  })
+
+  it('fires a sample toast via previewNotification', async () => {
+    const { previewNotification } = await import('../src/client/notify.ts')
+    previewNotification(base, t)
+    expect(toastHost().textContent).toContain('重构登录模块并补充测试')
   })
 
   it('no-ops quietly for built-in tones without Web Audio support', async () => {
@@ -284,5 +399,24 @@ describe('sound modes', () => {
     const { notifyEvent } = await import('../src/client/notify.ts')
     notifyEvent({ kind: 'turn', sessionId: 's1' }, { ...base, sound: 'off', soundUrl: 'x.mp3' }, t)
     expect(MockAudio.instances).toHaveLength(0)
+  })
+
+  it('requests Notification permission and unlocks AudioContext on first gesture, and supports disposal', async () => {
+    MockNotification.permission = 'default'
+    vi.stubGlobal('AudioContext', MockAudioContext)
+    const { ensureAudioUnlock, requestBrowserNotificationPermission } = await import('../src/client/notify.ts')
+
+    const dispose = ensureAudioUnlock()
+    document.dispatchEvent(new Event('pointerdown'))
+    expect(MockNotification.requestPermission).toHaveBeenCalledTimes(1)
+    expect(MockAudioContext.instances).toHaveLength(1)
+
+    // Subsequent gestures are no-ops once unlocked.
+    document.dispatchEvent(new Event('keydown'))
+    expect(MockNotification.requestPermission).toHaveBeenCalledTimes(1)
+    dispose()
+
+    MockNotification.permission = 'granted'
+    await expect(requestBrowserNotificationPermission()).resolves.toBe('granted')
   })
 })

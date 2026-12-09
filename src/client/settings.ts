@@ -6,10 +6,13 @@
  */
 
 /** Which sound a reminder plays. */
-export type SoundMode = 'off' | 'single' | 'double' | 'custom'
+export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom'
 
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left'
+
+/** When reminders should fire relative to window focus and active session. */
+export type FocusPolicy = 'always' | 'background-session' | 'unfocused'
 
 export interface TaskNotifySettings {
   /** Master switch. */
@@ -29,11 +32,17 @@ export interface TaskNotifySettings {
   review: boolean
   /** Remind when a turn or background job fails. */
   failure: boolean
+  /** Ignore events originating from child subagent sessions (`origin === 'subagent'`). */
+  ignoreSubagents: boolean
   /** Also send an OS-level browser notification. */
   browser: boolean
+  /** Show unread completion count `(N)` in the window title when unfocused or in background. */
+  titleBadge: boolean
+  /** Focus-based suppression policy. */
+  focusPolicy: FocusPolicy
   /** Which sound to play on a reminder. */
   soundMode: SoundMode
-  /** Audio URL for `soundMode: 'custom'`; an empty URL falls back to the built-in two-tone. */
+  /** Audio URL for `soundMode: 'custom'`; an empty or unsafe URL falls back to the built-in two-tone. */
   soundUrl: string
   /** Sound volume, `0`–`1`. */
   volume: number
@@ -62,7 +71,10 @@ const DEFAULTS: TaskNotifySettings = {
   allSessions: false,
   review: true,
   failure: true,
+  ignoreSubagents: true,
   browser: true,
+  titleBadge: true,
+  focusPolicy: 'always',
   soundMode: 'off',
   soundUrl: '',
   volume: 1,
@@ -76,6 +88,11 @@ const DEFAULTS: TaskNotifySettings = {
   mutedSessions: [],
 }
 
+/** Return a fresh copy of the default settings snapshot. */
+export function defaultSettings(): TaskNotifySettings {
+  return { ...DEFAULTS, mutedSessions: [] }
+}
+
 /** Current storage key — the record shape is defined by {@link TaskNotifySettings}. */
 const STORAGE_KEY = 'dsh.taskNotify.v3'
 /**
@@ -84,8 +101,50 @@ const STORAGE_KEY = 'dsh.taskNotify.v3'
  */
 const LEGACY_KEY = 'dsh.taskNotify.v2'
 
-const SOUND_MODES: readonly SoundMode[] = ['off', 'single', 'double', 'custom']
+export const SETTINGS_EXPORT_FORMAT = 'dsh-task-notify-settings'
+export const SETTINGS_EXPORT_SCHEMA_VERSION = 1
+export const SETTINGS_IMPORT_MAX_BYTES = 128 * 1024
+
+export type SettingsImportErrorCode =
+  | 'empty-file'
+  | 'too-large'
+  | 'invalid-json'
+  | 'invalid-data'
+  | 'invalid-format'
+  | 'unsupported-version'
+  | 'missing-settings'
+
+export type SettingsImportResult =
+  | { ok: true; settings: TaskNotifySettings }
+  | { ok: false; code: SettingsImportErrorCode }
+
+const SOUND_MODES: readonly SoundMode[] = ['off', 'single', 'double', 'chime', 'custom']
 const TOAST_POSITIONS: readonly ToastPosition[] = ['bottom-right', 'bottom-left', 'top-right', 'top-left']
+const FOCUS_POLICIES: readonly FocusPolicy[] = ['always', 'background-session', 'unfocused']
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/
+const MAX_SOUND_URL_LENGTH = 2048
+
+/**
+ * Validate whether a custom audio URL is safe to hand to `<audio>`.
+ * Empty/whitespace strings are treated as valid (they fall back to two-tone).
+ */
+export function isSafeSoundUrl(url: string): boolean {
+  if (typeof url !== 'string') return false
+  const trimmed = url.trim()
+  if (trimmed === '') return true
+  if (trimmed.length > MAX_SOUND_URL_LENGTH || CONTROL_CHARS_RE.test(trimmed)) return false
+  if (trimmed.startsWith('//')) return false
+  if (/^data:audio\//i.test(trimmed)) return true
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'blob:'
+    } catch {
+      return false
+    }
+  }
+  return true
+}
 
 /** Coerce a stored boolean, falling back to the default for non-boolean junk. */
 function bool(value: unknown, fallback: boolean): boolean {
@@ -107,8 +166,19 @@ function whitelist<T extends string>(value: unknown, allowed: readonly T[], fall
   return allowed.includes(value as T) ? (value as T) : fallback
 }
 
-function strArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+/** Trim, drop blanks, and deduplicate session id arrays while preserving order. */
+function normalizeMutedSessions(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (trimmed === '' || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
 }
 
 /**
@@ -126,7 +196,10 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     allSessions: bool(parsed.allSessions, DEFAULTS.allSessions),
     review: bool(parsed.review, DEFAULTS.review),
     failure: bool(parsed.failure, DEFAULTS.failure),
+    ignoreSubagents: bool(parsed.ignoreSubagents, DEFAULTS.ignoreSubagents),
     browser: bool(parsed.browser, DEFAULTS.browser),
+    titleBadge: bool(parsed.titleBadge, DEFAULTS.titleBadge),
+    focusPolicy: whitelist(parsed.focusPolicy, FOCUS_POLICIES, DEFAULTS.focusPolicy),
     soundMode: whitelist(parsed.soundMode, SOUND_MODES, DEFAULTS.soundMode),
     soundUrl: str(parsed.soundUrl, DEFAULTS.soundUrl),
     volume: num(parsed.volume, DEFAULTS.volume, 0, 1),
@@ -137,7 +210,7 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     quietEnabled: bool(parsed.quietEnabled, DEFAULTS.quietEnabled),
     quietFrom: str(parsed.quietFrom, DEFAULTS.quietFrom),
     quietTo: str(parsed.quietTo, DEFAULTS.quietTo),
-    mutedSessions: strArray(parsed.mutedSessions),
+    mutedSessions: normalizeMutedSessions(parsed.mutedSessions),
   }
 }
 
@@ -147,24 +220,25 @@ function migrateV2(parsed: Record<string, unknown>): TaskNotifySettings {
 }
 
 function parse(raw: string | null, legacy: boolean): TaskNotifySettings {
-  if (raw === null) return { ...DEFAULTS, mutedSessions: [] }
+  if (raw === null) return defaultSettings()
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    return legacy ? migrateV2(parsed) : sanitize(parsed)
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return defaultSettings()
+    return legacy ? migrateV2(parsed as Record<string, unknown>) : sanitize(parsed as Partial<TaskNotifySettings>)
   } catch {
-    return { ...DEFAULTS, mutedSessions: [] }
+    return defaultSettings()
   }
 }
 
 function load(): TaskNotifySettings {
-  if (typeof localStorage === 'undefined') return { ...DEFAULTS, mutedSessions: [] }
+  if (typeof localStorage === 'undefined') return defaultSettings()
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (raw !== null) return parse(raw, false)
     // First run on v3: carry a v2 record over (toggles preserved, the sound
     // boolean becomes its mode), then retire the old key.
     const legacy = localStorage.getItem(LEGACY_KEY)
-    if (legacy === null) return { ...DEFAULTS, mutedSessions: [] }
+    if (legacy === null) return defaultSettings()
     const migrated = parse(legacy, true)
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated))
@@ -174,13 +248,17 @@ function load(): TaskNotifySettings {
     }
     return migrated
   } catch {
-    return { ...DEFAULTS, mutedSessions: [] }
+    return defaultSettings()
   }
 }
 
 let current: TaskNotifySettings = load()
 
 const listeners = new Set<() => void>()
+
+function emit(): void {
+  for (const listener of [...listeners]) listener()
+}
 
 function persist(): void {
   if (typeof localStorage === 'undefined') return
@@ -191,16 +269,87 @@ function persist(): void {
   }
 }
 
+// Keep multiple open browser tabs/windows in sync when settings change elsewhere.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (event) => {
+    if (event.key !== null && event.key !== STORAGE_KEY) return
+    current = load()
+    emit()
+  })
+}
+
 /** Read the current settings snapshot (stable reference until a change). */
 export function getSettings(): TaskNotifySettings {
   return current
 }
 
-/** Set one field, persist, and notify subscribers. */
+/** Set one field, sanitize, persist, and notify subscribers. */
 export function setSetting<K extends keyof TaskNotifySettings>(key: K, value: TaskNotifySettings[K]): void {
-  current = { ...current, [key]: value }
+  current = sanitize({ ...current, [key]: value })
   persist()
-  for (const listener of listeners) listener()
+  emit()
+}
+
+/** Apply a partial settings patch atomically, sanitize, persist, and notify once. */
+export function setSettings(patch: Partial<TaskNotifySettings>): void {
+  current = sanitize({ ...current, ...patch })
+  persist()
+  emit()
+}
+
+/** Restore every setting to its documented default. */
+export function resetSettings(): void {
+  current = defaultSettings()
+  persist()
+  emit()
+}
+
+/** Export the current settings as a formatted JSON envelope (matches Powertools transfer style). */
+export function exportSettingsJson(): string {
+  return `${JSON.stringify({
+    format: SETTINGS_EXPORT_FORMAT,
+    schemaVersion: SETTINGS_EXPORT_SCHEMA_VERSION,
+    exportedAt: new Date().toISOString(),
+    settings: current,
+  }, null, 2)}\n`
+}
+
+/** Validate and import a JSON settings backup, returning structured error codes on failure. */
+export function importSettingsJson(rawText: string): SettingsImportResult {
+  if (typeof rawText !== 'string' || rawText.trim() === '') {
+    return { ok: false, code: 'empty-file' }
+  }
+  const bytes = typeof TextEncoder === 'function'
+    ? new TextEncoder().encode(rawText).length
+    : rawText.length
+  if (bytes > SETTINGS_IMPORT_MAX_BYTES) {
+    return { ok: false, code: 'too-large' }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText)
+  } catch {
+    return { ok: false, code: 'invalid-json' }
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, code: 'invalid-data' }
+  }
+  const envelope = parsed as Record<string, unknown>
+  if (envelope.format !== SETTINGS_EXPORT_FORMAT) {
+    return { ok: false, code: 'invalid-format' }
+  }
+  if (envelope.schemaVersion !== SETTINGS_EXPORT_SCHEMA_VERSION) {
+    return { ok: false, code: 'unsupported-version' }
+  }
+  const rawSettings = envelope.settings
+  if (rawSettings === null || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
+    return { ok: false, code: 'missing-settings' }
+  }
+  const next = sanitize(rawSettings as Partial<TaskNotifySettings>)
+  current = next
+  persist()
+  emit()
+  return { ok: true, settings: next }
 }
 
 /** Subscribe to settings changes; returns the disposer. */

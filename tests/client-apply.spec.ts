@@ -2,13 +2,10 @@
 /**
  * Client-half integration tests: drives `apply(ctx)` against a fake Cordis
  * client context built from the three real source shapes.
- *
- * This is the seat that regressed before (the 0.1.1 `settings.plugin.item`
- * keyed-slot bug shipped because nothing exercised `apply`), so it asserts both
- * the registrations and the watcher's end-to-end behavior.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.ts'
+import { resetSettings, setSetting } from '../src/client/settings.ts'
 
 /** Minimal observable source with a test-only `set`. */
 function source<T>(initial: T) {
@@ -27,39 +24,53 @@ function source<T>(initial: T) {
   }
 }
 
+interface ListRowOpt {
+  running: boolean
+  displayTitle?: string
+  origin?: 'subagent'
+  mainView?: number
+}
+
 /** Build a `SessionListState`-shaped snapshot. */
-function listState(rows: Record<string, { running: boolean; displayTitle?: string }>) {
+function listState(
+  rows: Record<string, ListRowOpt>,
+  phase: 'pending' | 'ready' = 'ready',
+) {
   const byId: Record<string, unknown> = {}
   for (const [id, row] of Object.entries(rows)) {
     byId[id] = {
       id,
       displayTitle: row.displayTitle ?? id,
       running: row.running,
-      retainedBy: {},
+      ...(row.origin === undefined ? {} : { origin: row.origin }),
+      retainedBy: row.mainView ? { mainView: row.mainView } : {},
       blank: false,
       updatedAt: 0,
     }
   }
-  return { ids: Object.keys(rows), byId, phase: 'ready', projectionsBySession: {} }
+  return { ids: Object.keys(rows), byId, phase, projectionsBySession: {} }
 }
 
 /** Build a `SessionStatusSnapshot`-shaped map. */
-function statusState(entries: Record<string, { running?: boolean; pending?: { key: string; kind: string } }> = {}) {
+function statusState(
+  entries: Record<string, { running?: boolean; pending?: { key: string; kind: string }; completionUnread?: boolean }> = {},
+) {
   const map = new Map<string, unknown>()
   for (const [id, value] of Object.entries(entries)) {
     map.set(id, {
       running: value.running,
       pendingInteraction: value.pending === undefined ? undefined : { ...value.pending, sessionId: id },
-      completionUnread: false,
+      completionUnread: value.completionUnread ?? false,
     })
   }
   return map
 }
 
-function createHarness() {
-  const list = source(listState({}))
+function createHarness(initialPhase: 'pending' | 'ready' = 'ready') {
+  const list = source(listState({}, initialPhase))
   const sessionStatus = source(statusState())
   const jobState = source({ rows: {}, observed: {} } as { rows: Record<string, unknown>; observed: Record<string, unknown> })
+  const sessionFaces = new Map<string, ReturnType<typeof source<{ lastAgentError: string | null }>>>()
 
   const effectCallbacks: Array<() => unknown> = []
   const effects: string[] = []
@@ -93,7 +104,10 @@ function createHarness() {
     },
     sessions: {
       list,
-      binding: () => undefined,
+      binding: (id: string) => {
+        const face = sessionFaces.get(id)
+        return face === undefined ? undefined : { session: face }
+      },
     },
     uiSession: { sessionStatus },
     jobs: {
@@ -106,24 +120,48 @@ function createHarness() {
     },
   }
 
-  // Run every registered effect and collect its disposer (the effect body
-  // returns the teardown function).
   const start = (): Array<() => void> => effectCallbacks.map((callback) => {
     const disposer = callback()
     return typeof disposer === 'function' ? disposer as () => void : () => {}
   })
 
-  return { ctx, list, sessionStatus, jobState, start, registrations, injections, dictionaries, jobWatchers, effects }
+  return {
+    ctx,
+    list,
+    sessionStatus,
+    jobState,
+    sessionFaces,
+    attachFace: (id: string, initialError: string | null = null) => {
+      const face = source({ lastAgentError: initialError })
+      sessionFaces.set(id, face)
+      return face
+    },
+    start,
+    registrations,
+    injections,
+    dictionaries,
+    jobWatchers,
+    effects,
+  }
 }
 
 function toastText(): string {
   return document.querySelector('[data-task-notify-toasts]')?.textContent ?? ''
 }
 
-beforeEach(() => {
-  document.body.innerHTML = ''
+function clearToastsDom(): void {
   document.querySelectorAll('[data-task-notify-toasts]').forEach((node) => node.remove())
+}
+
+beforeEach(() => {
+  vi.restoreAllMocks()
+  document.body.innerHTML = ''
+  clearToastsDom()
   localStorage.clear()
+  resetSettings()
+  document.title = 'DeepSeek Harness'
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true)
 })
 
 describe('client inject surface', () => {
@@ -136,7 +174,6 @@ describe('apply(ctx)', () => {
   it('registers the dictionaries for both shipped locales', () => {
     const harness = createHarness()
     apply(harness.ctx as never)
-    // `ctx.effect` defers the body until the fiber mounts.
     expect(harness.dictionaries).toEqual([])
     harness.start()
     expect(harness.dictionaries).toEqual([{ ns: 'task-notify', locales: ['zh', 'en'] }])
@@ -148,7 +185,7 @@ describe('apply(ctx)', () => {
     apply(harness.ctx as never)
     expect(harness.injections).toEqual(['settings.plugins.tab'])
     expect(harness.registrations).toHaveLength(1)
-    const registration = harness.registrations[0]
+    const registration = harness.registrations[0]!
     expect(registration.name).toBe('settings.plugins.tab')
     expect(registration.id).toBe('task-notify')
     expect(registration.locale).toBe('task-notify')
@@ -160,6 +197,20 @@ describe('apply(ctx)', () => {
     const harness = createHarness()
     apply(harness.ctx as never)
     expect(harness.injections).not.toContain('settings.plugin.item')
+  })
+
+  it('waits until list.phase becomes ready before establishing baseline', () => {
+    const harness = createHarness('pending')
+    apply(harness.ctx as never)
+    harness.start()
+
+    harness.list.set(listState({ a: { running: true, displayTitle: 'Hydrating' } }, 'pending'))
+    harness.list.set(listState({ a: { running: false, displayTitle: 'Hydrating' } }, 'ready'))
+    expect(toastText()).toBe('')
+
+    harness.list.set(listState({ a: { running: true, displayTitle: 'Hydrating' } }, 'ready'))
+    harness.list.set(listState({ a: { running: false, displayTitle: 'Hydrating' } }, 'ready'))
+    expect(toastText()).toContain('task-notify:event.turn')
   })
 
   it('establishes a silent baseline and then reminds on a finished turn', () => {
@@ -187,16 +238,139 @@ describe('apply(ctx)', () => {
     expect(toastText()).toContain('task-notify:review.approval')
   })
 
-  it('opens a job stream for a session once it is observed running, and releases it on teardown', () => {
+  it('suppresses child subagent sessions when ignoreSubagents is enabled', () => {
+    const harness = createHarness()
+    apply(harness.ctx as never)
+    harness.start()
+
+    harness.list.set(listState({
+      child: { running: true, displayTitle: 'Subagent', origin: 'subagent' },
+    }))
+    harness.list.set(listState({
+      child: { running: false, displayTitle: 'Subagent', origin: 'subagent' },
+    }))
+    expect(toastText()).toBe('')
+
+    setSetting('ignoreSubagents', false)
+    harness.list.set(listState({
+      child: { running: true, displayTitle: 'Subagent', origin: 'subagent' },
+    }))
+    harness.list.set(listState({
+      child: { running: false, displayTitle: 'Subagent', origin: 'subagent' },
+    }))
+    expect(toastText()).toContain('Subagent')
+  })
+
+  it('respects focusPolicy for background-session and unfocused modes', () => {
+    const harness = createHarness()
+    apply(harness.ctx as never)
+    harness.start()
+
+    setSetting('focusPolicy', 'background-session')
+    harness.list.set(listState({
+      main: { running: true, displayTitle: 'Main', mainView: 1 },
+      bg: { running: true, displayTitle: 'Background' },
+    }))
+    // Focused mainView is suppressed.
+    harness.list.set(listState({
+      main: { running: false, displayTitle: 'Main', mainView: 1 },
+      bg: { running: true, displayTitle: 'Background' },
+    }))
+    expect(toastText()).toBe('')
+
+    // Background session fires even while focused.
+    harness.list.set(listState({
+      main: { running: false, displayTitle: 'Main', mainView: 1 },
+      bg: { running: false, displayTitle: 'Background' },
+    }))
+    expect(toastText()).toContain('Background')
+
+    // Unfocused mode suppresses while focused, fires when blurred/hidden.
+    clearToastsDom()
+    setSetting('focusPolicy', 'unfocused')
+    harness.list.set(listState({ bg: { running: true, displayTitle: 'Hidden' } }))
+    harness.list.set(listState({ bg: { running: false, displayTitle: 'Hidden' } }))
+    expect(toastText()).toBe('')
+
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+    harness.list.set(listState({ bg: { running: true, displayTitle: 'Hidden' } }))
+    harness.list.set(listState({ bg: { running: false, displayTitle: 'Hidden' } }))
+    expect(toastText()).toContain('Hidden')
+  })
+
+  it('emits failure alert from lastAgentError and coalesces the trailing turn completion', () => {
+    const harness = createHarness()
+    const face = harness.attachFace('a', null)
+    apply(harness.ctx as never)
+    harness.start()
+
+    harness.list.set(listState({ a: { running: true, displayTitle: 'Deploy' } }))
+    face.set({ lastAgentError: 'rate limited' })
+    expect(toastText()).toContain('task-notify:event.failure')
+    expect(toastText()).toContain('rate limited')
+
+    clearToastsDom()
+    harness.list.set(listState({ a: { running: false, displayTitle: 'Deploy' } }))
+    // Trailing turn transition right after failure must not trigger a second "turn finished" toast.
+    expect(toastText()).toBe('')
+  })
+
+  it('updates and clears the (N) window title badge across completionUnread, focus, and teardown', () => {
     const harness = createHarness()
     apply(harness.ctx as never)
     const disposers = harness.start()
 
-    harness.list.set(listState({ a: { running: true } }))
-    expect([...harness.jobWatchers.keys()]).toEqual(['a'])
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+    harness.list.set(listState({
+      a: { running: true, displayTitle: 'Alpha', mainView: 1 },
+      b: { running: false, displayTitle: 'Beta' },
+    }))
+    harness.list.set(listState({
+      a: { running: false, displayTitle: 'Alpha', mainView: 1 },
+      b: { running: false, displayTitle: 'Beta' },
+    }))
+    harness.sessionStatus.set(statusState({
+      b: { running: false, completionUnread: true },
+    }))
+    expect(document.title).toBe('(2) DeepSeek Harness')
+
+    // Focusing the window clears the focused mainView session `a`, leaving background `b`.
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+    window.dispatchEvent(new Event('focus'))
+    expect(document.title).toBe('(1) DeepSeek Harness')
+
+    // Disabling titleBadge restores clean document.title.
+    setSetting('titleBadge', false)
+    expect(document.title).toBe('DeepSeek Harness')
+
+    setSetting('titleBadge', true)
+    expect(document.title).toBe('(1) DeepSeek Harness')
 
     for (const dispose of disposers) dispose()
+    expect(document.title).toBe('DeepSeek Harness')
+  })
+
+  it('suppresses muted sessions and watches all sessions when allSessions is toggled', () => {
+    const harness = createHarness()
+    apply(harness.ctx as never)
+    const disposers = harness.start()
+
+    harness.list.set(listState({ a: { running: false }, b: { running: true } }))
+    expect([...harness.jobWatchers.keys()]).toEqual(['b'])
+
+    setSetting('allSessions', true)
+    expect([...harness.jobWatchers.keys()].sort()).toEqual(['a', 'b'])
+
+    setSetting('mutedSessions', ['b'])
+    harness.list.set(listState({ a: { running: false }, b: { running: false } }))
+    expect(toastText()).toBe('')
+
+    // Removing session `a` stops its job watcher.
+    harness.list.set(listState({ b: { running: false } }))
     expect(harness.jobWatchers.get('a')).toHaveBeenCalledTimes(1)
+
+    for (const dispose of disposers) dispose()
+    expect(harness.jobWatchers.get('b')).toHaveBeenCalledTimes(1)
   })
 
   it('stops reminding after teardown', () => {
@@ -209,7 +383,7 @@ describe('apply(ctx)', () => {
     expect(toastText()).toContain('task-notify:event.turn')
 
     for (const dispose of disposers) dispose()
-    document.querySelectorAll('[data-task-notify-toasts]').forEach((node) => node.remove())
+    clearToastsDom()
     harness.list.set(listState({ a: { running: true, displayTitle: 'Deploy' } }))
     harness.list.set(listState({ a: { running: false, displayTitle: 'Deploy' } }))
     expect(toastText()).toBe('')

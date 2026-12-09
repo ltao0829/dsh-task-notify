@@ -1,15 +1,15 @@
 // @vitest-environment jsdom
 /**
- * Render tests for the task-notify settings page. The card is the only React
- * surface this plugin ships, so these tests mount it for real (react-dom
- * createRoot) and drive the native controls through dispatchEvent, asserting
- * that every control round-trips through the localStorage settings store.
+ * Render tests for the task-notify settings page. Mounts the component via
+ * react-dom createRoot and drives native controls and action buttons through
+ * DOM events, verifying persistence, live previews, and DSH catalog chips.
  */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { zh, type SettingsCardKey } from '../src/client/locales.ts'
-import { getSettings, setSetting, type TaskNotifySettings } from '../src/client/settings.ts'
+import { clearToasts } from '../src/client/notify.ts'
+import { exportSettingsJson, getSettings, resetSettings, setSetting, type TaskNotifySettings } from '../src/client/settings.ts'
 import { TaskNotifySettingsCard, type TaskNotifySettingsCardProps } from '../src/client/TaskNotifySettingsCard.tsx'
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -28,7 +28,6 @@ function memoryStorage(): Storage {
   } as unknown as Storage
 }
 
-/** The store fields each test may have touched in an earlier test. */
 const DEFAULTS: TaskNotifySettings = {
   enabled: true,
   turn: true,
@@ -36,7 +35,10 @@ const DEFAULTS: TaskNotifySettings = {
   allSessions: false,
   review: true,
   failure: true,
+  ignoreSubagents: true,
   browser: true,
+  titleBadge: true,
+  focusPolicy: 'always',
   soundMode: 'off',
   soundUrl: '',
   volume: 1,
@@ -53,22 +55,16 @@ const DEFAULTS: TaskNotifySettings = {
 let container: HTMLElement
 let root: Root | null = null
 
-async function renderCard(): Promise<HTMLElement> {
+async function renderCard(extraProps: Partial<TaskNotifySettingsCardProps> = {}): Promise<HTMLElement> {
   container = document.createElement('div')
   document.body.appendChild(container)
   await act(async () => {
     root = createRoot(container)
-    root.render(<TaskNotifySettingsCard {...({ t } as unknown as TaskNotifySettingsCardProps)} />)
+    root.render(<TaskNotifySettingsCard {...({ t, ...extraProps } as unknown as TaskNotifySettingsCardProps)} />)
   })
   return container
 }
 
-/**
- * Set a DOM value through the prototype's native setter and fire React's
- * onChange. React installs a value tracker on the node itself, so assigning
- * `node.value` directly updates the tracker too and the change event is then
- * deduplicated away — the native setter bypasses that interception.
- */
 async function change(node: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string): Promise<void> {
   const proto: object = node instanceof HTMLTextAreaElement
     ? HTMLTextAreaElement.prototype
@@ -88,31 +84,28 @@ async function click(node: Element): Promise<void> {
 }
 
 beforeEach(() => {
+  vi.restoreAllMocks()
   globalThis.localStorage = memoryStorage()
-  // This file imports the settings store statically and the store keeps a
-  // module-level snapshot, so replacing `localStorage` alone would not reset
-  // it. A dynamic import after `vi.resetModules()` is the alternative, but it
-  // would hand the card a second React instance — the renderer and the
-  // component would then disagree about the hook dispatcher. Every field is
-  // put back to its documented default instead, so no test can observe
-  // another test's edits.
   for (const key of Object.keys(DEFAULTS) as (keyof TaskNotifySettings)[]) {
     setSetting(key, DEFAULTS[key])
   }
+  clearToasts()
   document.body.innerHTML = ''
 })
 
 afterEach(async () => {
   await act(async () => { root?.unmount() })
   root = null
+  clearToasts()
   document.body.innerHTML = ''
 })
 
 describe('TaskNotifySettingsCard', () => {
-  it('renders the page title, the boolean rows, and the customization controls', async () => {
+  it('renders the page title, status pills, grouped controls, and customization inputs', async () => {
     const page = await renderCard()
     expect(page.textContent).toContain('任务完成提醒')
-    expect(page.querySelectorAll('input[type=checkbox]')).toHaveLength(8)
+    expect(page.querySelector('[data-testid="tn-status-pill"]')?.textContent).toContain('监听中')
+    expect(page.querySelectorAll('input[type=checkbox]')).toHaveLength(10)
     expect(page.querySelectorAll('select')).toHaveLength(2)
     expect(page.querySelector('textarea')).not.toBeNull()
     expect(page.textContent).toContain('{title}（任务标题）')
@@ -120,73 +113,119 @@ describe('TaskNotifySettingsCard', () => {
 
   it('reflects the current store state in the checkboxes', async () => {
     await renderCard()
-    const boxes = container.querySelectorAll<HTMLInputElement>('input[type=checkbox]')
-    expect(boxes[0]!.checked).toBe(true) // enabled
-    expect(boxes[3]!.checked).toBe(false) // allSessions
+    expect(container.querySelector<HTMLInputElement>('[data-setting="enabled"]')!.checked).toBe(true)
+    expect(container.querySelector<HTMLInputElement>('[data-setting="allSessions"]')!.checked).toBe(false)
+    expect(container.querySelector<HTMLInputElement>('[data-setting="ignoreSubagents"]')!.checked).toBe(true)
+    expect(container.querySelector<HTMLInputElement>('[data-setting="titleBadge"]')!.checked).toBe(true)
   })
 
-  it('toggles a boolean row through the store', async () => {
+  it('toggles boolean rows through the store and updates the status pill', async () => {
     await renderCard()
-    const enabled = container.querySelectorAll<HTMLInputElement>('input[type=checkbox]')[0]!
+    const enabled = container.querySelector<HTMLInputElement>('[data-setting="enabled"]')!
     await click(enabled)
     expect(getSettings().enabled).toBe(false)
+    expect(container.querySelector('[data-testid="tn-status-pill"]')?.textContent).toContain('已暂停')
     await click(enabled)
     expect(getSettings().enabled).toBe(true)
+    expect(container.querySelector('[data-testid="tn-status-pill"]')?.textContent).toContain('监听中')
   })
 
-  it('shows the volume slider and URL field only for the matching sound modes', async () => {
+  it('switches focus policy via the segmented pill controls', async () => {
+    await renderCard()
+    const bgBtn = container.querySelector<HTMLButtonElement>('[data-focus-policy="background-session"]')!
+    await click(bgBtn)
+    expect(getSettings().focusPolicy).toBe('background-session')
+    expect(bgBtn.getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('shows the volume slider, preview button, and URL field only for matching sound modes', async () => {
     await renderCard()
     expect(container.querySelector('input[type=url]')).toBeNull()
     expect(container.querySelector('input[type=range]')).toBeNull()
-    await change(container.querySelector('select')!, 'double')
-    expect(getSettings().soundMode).toBe('double')
+    expect(container.querySelector('[data-action="preview-sound"]')).toBeNull()
+
+    const soundSelect = container.querySelector<HTMLSelectElement>('[data-setting="soundMode"]')!
+    await change(soundSelect, 'chime')
+    expect(getSettings().soundMode).toBe('chime')
     expect(container.querySelector('input[type=range]')).not.toBeNull()
-    await change(container.querySelector('select')!, 'custom')
+    expect(container.querySelector('[data-action="preview-sound"]')).not.toBeNull()
+
+    await change(soundSelect, 'custom')
     expect(container.querySelector('input[type=url]')).not.toBeNull()
+    await change(container.querySelector<HTMLInputElement>('[data-setting="soundUrl"]')!, 'javascript:alert(1)')
+    expect(container.textContent).toContain('当前 URL 协议不受支持')
   })
 
   it('writes the custom sound URL and clamped volume through the store', async () => {
     await renderCard()
-    await change(container.querySelector('select')!, 'custom')
-    await change(container.querySelector<HTMLInputElement>('input[type=url]')!, 'https://example.com/ding.mp3')
+    await change(container.querySelector<HTMLSelectElement>('[data-setting="soundMode"]')!, 'custom')
+    await change(container.querySelector<HTMLInputElement>('[data-setting="soundUrl"]')!, 'https://example.com/ding.mp3')
     expect(getSettings().soundUrl).toBe('https://example.com/ding.mp3')
-    const volume = container.querySelector<HTMLInputElement>('input[type=range]')!
+    const volume = container.querySelector<HTMLInputElement>('[data-setting="volume"]')!
     await change(volume, '0.25')
     expect(getSettings().volume).toBe(0.25)
   })
 
   it('writes the toast position and the configured duration through the store', async () => {
     await renderCard()
-    const [soundSelect, positionSelect] = container.querySelectorAll<HTMLSelectElement>('select')
-    await change(positionSelect!, 'top-right')
+    await change(container.querySelector<HTMLSelectElement>('[data-setting="toastPosition"]')!, 'top-right')
     expect(getSettings().toastPosition).toBe('top-right')
-    const seconds = container.querySelector<HTMLInputElement>('input[type=number]')!
+    const seconds = container.querySelector<HTMLInputElement>('[data-setting="toastSeconds"]')!
     await change(seconds, '9')
     expect(getSettings().toastSeconds).toBe(9)
-    // Out-of-range input is ignored while typing and clamped on blur.
     await change(seconds, '99')
     expect(getSettings().toastSeconds).toBe(9)
     await act(async () => {
       seconds.value = '99'
-      // React delegates onBlur to the bubbling focusout event.
       seconds.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
     })
     expect(getSettings().toastSeconds).toBe(15)
   })
 
-  it('renders the template fields and writes both templates through the store', async () => {
+  it('renders template fields, placeholder insertion chips for both title and body, and live preview', async () => {
     await renderCard()
-    const [title, body] = container.querySelectorAll<HTMLInputElement>('input[type=text]')
-    await change(title!, '[{kind}] {title}')
-    await change(body!, '{session}')
-    expect(getSettings().templateTitle).toBe('[{kind}] {title}')
-    expect(getSettings().templateBody).toBe('{session}')
+    const title = container.querySelector<HTMLInputElement>('[data-setting="templateTitle"]')!
+    const body = container.querySelector<HTMLInputElement>('[data-setting="templateBody"]')!
+    await act(async () => {
+      title.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    })
+    await click(container.querySelector('[data-placeholder="{kind}"]')!)
+    await change(title, `${getSettings().templateTitle} {title}`)
+    await act(async () => {
+      body.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    })
+    await change(body, 'session ')
+    await click(container.querySelector('[data-placeholder="{session}"]')!)
+    expect(getSettings().templateTitle).toBe('{kind} {title}')
+    expect(getSettings().templateBody).toBe('session {session}')
+    const preview = container.querySelector('[data-testid="tn-template-preview"]')!
+    expect(preview.textContent).toContain('任务已完成 重构登录模块并补充测试')
+    expect(preview.textContent).toContain('session sess-demo')
+  })
+
+  it('requests notification permission via the pill button and previews sound', async () => {
+    const req = vi.fn(async () => 'granted' as NotificationPermission)
+    vi.stubGlobal('Notification', { permission: 'default', requestPermission: req })
+    await renderCard()
+    expect(container.querySelector('[data-testid="tn-perm-pill"]')?.textContent).toContain('待授权')
+    await click(container.querySelector('[data-action="request-permission"]')!)
+    expect(req).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[data-testid="tn-perm-pill"]')?.textContent).toContain('已授权')
+
+    await change(container.querySelector<HTMLSelectElement>('[data-setting="soundMode"]')!, 'double')
+    await click(container.querySelector('[data-action="preview-sound"]')!)
+  })
+
+  it('fires a test toast when clicking the Test reminder button', async () => {
+    await renderCard()
+    await click(container.querySelector('[data-action="test-notify"]')!)
+    expect(document.querySelector('[data-task-notify-toasts]')?.textContent).toContain('重构登录模块并补充测试')
   })
 
   it('reveals the quiet-time fields when enabled and writes them through the store', async () => {
     await renderCard()
     expect(container.querySelectorAll('input[type=time]')).toHaveLength(0)
-    const quiet = container.querySelectorAll<HTMLInputElement>('input[type=checkbox]')[7]!
+    const quiet = container.querySelector<HTMLInputElement>('[data-setting="quietEnabled"]')!
     await click(quiet)
     expect(getSettings().quietEnabled).toBe(true)
     const times = container.querySelectorAll<HTMLInputElement>('input[type=time]')
@@ -196,13 +235,77 @@ describe('TaskNotifySettingsCard', () => {
     expect(getSettings().quietTo).toBe('07:00')
   })
 
+  it('renders DSH live session chips when useSessions is provided and toggles mute', async () => {
+    const useSessions = ((sel: (list: unknown) => unknown) => sel({
+      ids: ['s1', 's2', 'sub1'],
+      byId: {
+        s1: { id: 's1', displayTitle: 'Main Feature' },
+        s2: { id: 's2', displayTitle: 'Bug Fix' },
+        sub1: { id: 'sub1', displayTitle: 'Child Worker', origin: 'subagent' },
+      },
+      phase: 'ready',
+      projectionsBySession: {},
+    })) as unknown as TaskNotifySettingsCardProps['useSessions']
+
+    await renderCard({ useSessions })
+    expect(container.querySelector('[data-session-chip="sub1"]')).toBeNull()
+    const chip = container.querySelector<HTMLButtonElement>('[data-session-chip="s1"]')!
+    expect(chip.getAttribute('data-muted')).toBe('false')
+    await click(chip)
+    expect(getSettings().mutedSessions).toEqual(['s1'])
+    expect(chip.getAttribute('data-muted')).toBe('true')
+    await click(chip)
+    expect(getSettings().mutedSessions).toEqual([])
+  })
+
   it('keeps the muted-sessions draft while storing the filtered id list', async () => {
     await renderCard()
-    const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!
+    const textarea = container.querySelector<HTMLTextAreaElement>('[data-setting="mutedSessions"]')!
     await change(textarea, 'sess_a\nsess_b')
     expect(getSettings().mutedSessions).toEqual(['sess_a', 'sess_b'])
-    // The draft (with the trailing newline mid-edit) survives the re-render.
     expect(textarea.value).toBe('sess_a\nsess_b')
+  })
+
+  it('exports, imports, and resets settings cleanly with status feedback', async () => {
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    await renderCard()
+
+    setSetting('soundMode', 'chime')
+    await click(container.querySelector('[data-action="export"]')!)
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[data-testid="tn-config-feedback"]')?.textContent).toContain('已导出配置文件')
+
+    const backup = exportSettingsJson()
+    await click(container.querySelector('[data-action="reset"]')!)
+    expect(getSettings().soundMode).toBe('off')
+    expect(container.querySelector('[data-testid="tn-config-feedback"]')?.textContent).toContain('已恢复默认设置')
+
+    const fileInput = container.querySelector<HTMLInputElement>('[data-testid="tn-import-input"]')!
+    const validFile = { text: async () => backup } as unknown as File
+    Object.defineProperty(fileInput, 'files', { value: [validFile], configurable: true })
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(getSettings().soundMode).toBe('chime')
+    expect(container.querySelector('[data-testid="tn-config-feedback"]')?.textContent).toContain('已导入并应用配置')
+
+    for (const payload of [
+      '',
+      '[]',
+      JSON.stringify({ format: 'bad', schemaVersion: 1, settings: {} }),
+      JSON.stringify({ format: 'dsh-task-notify-settings', schemaVersion: 9, settings: {} }),
+      JSON.stringify({ format: 'dsh-task-notify-settings', schemaVersion: 1, settings: null }),
+    ]) {
+      const badFile = { text: async () => payload } as unknown as File
+      Object.defineProperty(fileInput, 'files', { value: [badFile], configurable: true })
+      await act(async () => {
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+        await new Promise((r) => setTimeout(r, 0))
+      })
+      expect(container.querySelector('[data-testid="tn-config-feedback"]')?.getAttribute('role')).toBe('alert')
+    }
+    resetSettings()
   })
 
   it('re-renders when the store changes from outside the card', async () => {
@@ -210,16 +313,12 @@ describe('TaskNotifySettingsCard', () => {
     await act(async () => {
       setSetting('toastPosition', 'top-left')
     })
-    const [, positionSelect] = container.querySelectorAll<HTMLSelectElement>('select')
-    expect(positionSelect!.value).toBe('top-left')
+    expect(container.querySelector<HTMLSelectElement>('[data-setting="toastPosition"]')!.value).toBe('top-left')
   })
 
-  // Runs after the test above deliberately moved `toastPosition`: it fails if
-  // the beforeEach reset stops restoring the documented defaults.
   it('starts from the documented defaults whatever an earlier test touched', async () => {
     await renderCard()
-    const [, positionSelect] = container.querySelectorAll<HTMLSelectElement>('select')
     expect(getSettings()).toMatchObject(DEFAULTS)
-    expect(positionSelect!.value).toBe('bottom-right')
+    expect(container.querySelector<HTMLSelectElement>('[data-setting="toastPosition"]')!.value).toBe('bottom-right')
   })
 })

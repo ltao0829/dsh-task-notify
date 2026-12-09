@@ -9,7 +9,12 @@ import { diffCompletions, toSnapshotView } from '../src/detect.ts'
 
 type JobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
 
-interface SessionInput { running: boolean; displayTitle?: string }
+interface SessionInput {
+  running: boolean
+  displayTitle?: string
+  origin?: 'subagent'
+  mainView?: number
+}
 
 /** Build a real-shaped `SessionListState` (only the fields the detector reads). */
 function list(byId: Record<string, SessionInput>) {
@@ -19,7 +24,8 @@ function list(byId: Record<string, SessionInput>) {
       id,
       displayTitle: row.displayTitle ?? id,
       running: row.running,
-      retainedBy: {},
+      ...(row.origin === undefined ? {} : { origin: row.origin }),
+      retainedBy: row.mainView ? { mainView: row.mainView } : {},
       blank: false,
       updatedAt: 0,
     }
@@ -28,13 +34,13 @@ function list(byId: Record<string, SessionInput>) {
 }
 
 /** Build a real-shaped `SessionStatusSnapshot`. */
-function status(entries: Record<string, { running?: boolean; pending?: { key: string; kind: string } }>) {
+function status(entries: Record<string, { running?: boolean; pending?: { key: string; kind: string }; completionUnread?: boolean }>) {
   const map = new Map<string, unknown>()
   for (const [id, value] of Object.entries(entries)) {
     map.set(id, {
       running: value.running,
       pendingInteraction: value.pending === undefined ? undefined : { ...value.pending, sessionId: id },
-      completionUnread: false,
+      completionUnread: value.completionUnread ?? false,
     })
   }
   return map as never
@@ -89,6 +95,28 @@ describe('toSnapshotView', () => {
   it('ignores job rosters the watcher is not subscribed to', () => {
     const view = toSnapshotView(list({}), status({}), jobs({}))
     expect(view.jobs).toEqual({})
+  })
+
+  it('projects subagent origin, mainView retention, and completionUnread flags when active', () => {
+    const view = toSnapshotView(
+      list({
+        main: { running: false, displayTitle: 'Main', mainView: 1 },
+        child: { running: true, displayTitle: 'Worker', origin: 'subagent' },
+      }),
+      status({ main: { running: false, completionUnread: true } }),
+      jobs({}),
+    )
+    expect(view.sessions.main).toEqual({
+      running: false,
+      title: 'Main',
+      isMainView: true,
+      completionUnread: true,
+    })
+    expect(view.sessions.child).toEqual({
+      running: true,
+      title: 'Worker',
+      isSubagent: true,
+    })
   })
 })
 

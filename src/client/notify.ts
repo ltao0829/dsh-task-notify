@@ -1,23 +1,34 @@
 /**
- * Reminder rendering — a self-contained DOM toast plus optional browser
+ * Reminder rendering — a self-contained DOM toast (with tone accent, SVG icon,
+ * close button, and hover-pausable progress bar) plus optional browser
  * (OS-level) notification and a configurable sound.
  *
  * No React and no slot dependency: the toast mounts directly on document.body
  * so a reminder still works on screens with no Conversation seat (no Session
- * selected, settings panel open, and so on). DSH 0.2 exposes a `shell.overlay`
- * seat for frame-wide floating layers, but that seat is Session-agnostic only
- * in principle — occupying it costs a React root and a slot registration for
- * what is a transient, dismissable banner.
+ * selected, settings panel open, and so on).
  *
  * Every option degrades quietly: a bad template falls back to the built-in
- * copy, a broken custom sound to silence, and every rendered string goes
- * through `textContent`, so a template can never inject markup.
+ * copy, a broken or unsafe custom sound falls back to tone/silence, and every
+ * rendered string goes through `textContent`, so a template can never inject
+ * markup.
  * @module @ltao0829/dsh-task-notify/client/notify
  */
 
 import type { CompletionEvent } from '../detect.ts'
-import type { SoundMode, ToastPosition } from './settings.ts'
+import { isSafeSoundUrl, type SoundMode, type ToastPosition } from './settings.ts'
 import type { TaskNotifyTranslate } from './locales.ts'
+import styles from './notify.module.css'
+
+/** Visual severity tone for a reminder toast. */
+export type NotifyTone = 'success' | 'info' | 'warning' | 'error'
+
+/** Resolved notification payload shared between live toasts and UI previews. */
+export interface ResolvedNotification {
+  event: CompletionEvent
+  tone: NotifyTone
+  title: string
+  body: string
+}
 
 /** Notification channels and presentation options the watcher may use. */
 export interface NotifyOptions {
@@ -25,7 +36,7 @@ export interface NotifyOptions {
   browser: boolean
   /** Which sound to play (`'off'` plays nothing). */
   sound: SoundMode
-  /** Audio URL for `sound: 'custom'`; an empty URL falls back to the built-in two-tone. */
+  /** Audio URL for `sound: 'custom'`; an empty or unsafe URL falls back to the built-in two-tone. */
   soundUrl?: string
   /** Sound volume `0`–`1`; out-of-range or junk values are clamped. */
   volume?: number
@@ -39,6 +50,9 @@ export interface NotifyOptions {
   templateBody?: string
 }
 
+/** Pluggable delivery channel signature. */
+export type NotifyChannel = (notification: ResolvedNotification, options: NotifyOptions) => void
+
 /** How long a toast stays on screen when no (or an invalid) duration is set. */
 const DEFAULT_TOAST_SECONDS = 5
 const MIN_TOAST_SECONDS = 3
@@ -47,46 +61,46 @@ const MAX_TOAST_SECONDS = 15
 /** Maximum stacked toasts before the oldest is dropped. */
 const MAX_TOASTS = 4
 
-/** Fixed offsets of the toast column inside each screen corner. */
-const POSITION_CSS: Record<ToastPosition, readonly [string, string]> = {
-  'bottom-right': ['right:16px', 'bottom:16px'],
-  'bottom-left': ['left:16px', 'bottom:16px'],
-  'top-right': ['right:16px', 'top:16px'],
-  'top-left': ['left:16px', 'top:16px'],
-}
-
 /** Placeholders a custom template may use; anything else stays literal. */
 const TEMPLATE_PLACEHOLDER = /\{(title|session|kind)\}/g
 
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
 let toastHost: HTMLDivElement | null = null
 let audio: AudioContext | null = null
+const activeTimers = new Map<HTMLElement, () => void>()
 
-/** Compose the toast column's stylesheet for one screen corner. */
-function hostStyle(position: ToastPosition): string {
-  return [
-    'position:fixed',
-    ...POSITION_CSS[position],
-    'z-index:2147483000',
-    'display:flex',
-    'flex-direction:column',
-    'gap:8px',
-    'pointer-events:none',
-  ].join(';') + ';'
+/** Dock the fixed toast column to one screen corner while clearing opposite edges. */
+function applyHostPosition(host: HTMLDivElement, position: ToastPosition): void {
+  host.style.top = position.startsWith('top-') ? '16px' : ''
+  host.style.bottom = position.startsWith('bottom-') ? '16px' : ''
+  host.style.left = position.endsWith('-left') ? '16px' : ''
+  host.style.right = position.endsWith('-right') ? '16px' : ''
 }
 
 /** Locate or create the fixed toast column appended to document.body, docked to `position`. */
 function ensureToastHost(position: ToastPosition): HTMLDivElement {
-  const style = hostStyle(position)
   if (toastHost !== null && document.body.contains(toastHost)) {
-    toastHost.style.cssText = style
+    toastHost.className = styles.host
+    applyHostPosition(toastHost, position)
     return toastHost
   }
   const host = document.createElement('div')
   host.setAttribute('data-task-notify-toasts', '')
-  host.style.cssText = style
+  host.className = styles.host
+  applyHostPosition(host, position)
   document.body.appendChild(host)
   toastHost = host
   return host
+}
+
+/** Derive visual severity tone from a completion event. */
+export function toneOf(event: CompletionEvent): NotifyTone {
+  if (event.kind === 'turn') return 'success'
+  if (event.kind === 'review') return 'warning'
+  if (event.kind === 'failure') return 'error'
+  if (event.job.status === 'failed' || event.job.status === 'killed') return 'error'
+  return 'info'
 }
 
 /** Human title for one completion event. */
@@ -140,14 +154,24 @@ function reviewKindLabel(kind: string, t: TaskNotifyTranslate): string {
   return kind
 }
 
-/** Fire every enabled channel for one completion event. */
-export function notifyEvent(event: CompletionEvent, options: NotifyOptions, t: TaskNotifyTranslate): void {
+/** Resolve title, body, and tone for a completion event given user options. */
+export function resolveNotification(
+  event: CompletionEvent,
+  options: Pick<NotifyOptions, 'templateTitle' | 'templateBody'>,
+  t: TaskNotifyTranslate,
+): ResolvedNotification {
   const titleTemplate = options.templateTitle ?? ''
   const bodyTemplate = options.templateBody ?? ''
   const title = titleTemplate.trim() === '' ? titleOf(event, t) : renderTemplate(titleTemplate, event, t)
   const body = bodyTemplate.trim() === '' ? bodyOf(event, t) : renderTemplate(bodyTemplate, event, t)
-  showToast(title, body, options.toastSeconds, options.toastPosition ?? 'bottom-right')
-  if (options.browser) showBrowserNotification(title, body)
+  return { event, tone: toneOf(event), title, body }
+}
+
+/** Fire every enabled channel for one completion event. */
+export function notifyEvent(event: CompletionEvent, options: NotifyOptions, t: TaskNotifyTranslate): void {
+  const resolved = resolveNotification(event, options, t)
+  showToast(resolved, options.toastSeconds, options.toastPosition ?? 'bottom-right', t('toast.close'))
+  if (options.browser) showBrowserNotification(resolved)
   if (options.sound !== 'off') playSound(options.sound, options.volume ?? 1, options.soundUrl ?? '')
 }
 
@@ -157,54 +181,177 @@ function toastMs(seconds: number | undefined): number {
   return Math.min(MAX_TOAST_SECONDS, Math.max(MIN_TOAST_SECONDS, Math.round(seconds))) * 1000
 }
 
-/** Append one auto-dismissing toast card. */
-function showToast(title: string, body: string, seconds: number | undefined, position: ToastPosition): void {
+/** Build a small tone-matched SVG icon using DOM primitives (no innerHTML). */
+function createToneIcon(tone: NotifyTone): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg')
+  svg.setAttribute('viewBox', '0 0 20 20')
+  svg.setAttribute('width', '18')
+  svg.setAttribute('height', '18')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '1.8')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+
+  const circle = document.createElementNS(SVG_NS, 'circle')
+  circle.setAttribute('cx', '10')
+  circle.setAttribute('cy', '10')
+  circle.setAttribute('r', '8')
+  svg.appendChild(circle)
+
+  const path = document.createElementNS(SVG_NS, 'path')
+  if (tone === 'success') {
+    path.setAttribute('d', 'M6.8 10.2 9 12.4l4.4-4.6')
+  } else if (tone === 'warning') {
+    path.setAttribute('d', 'M10 6.3v4.4M10 13.5h.01')
+  } else if (tone === 'error') {
+    path.setAttribute('d', 'M7.5 7.5l5 5M12.5 7.5l-5 5')
+  } else {
+    path.setAttribute('d', 'M10 9v4.2M10 6.5h.01')
+  }
+  svg.appendChild(path)
+  return svg
+}
+
+function disposeToastNode(node: Element): void {
+  const cleanup = activeTimers.get(node as HTMLElement)
+  if (cleanup !== undefined) {
+    activeTimers.delete(node as HTMLElement)
+    cleanup()
+  }
+  node.remove()
+}
+
+/** Append one auto-dismissing toast card with close button and hover-to-pause timer. */
+function showToast(
+  notification: ResolvedNotification,
+  seconds: number | undefined,
+  position: ToastPosition,
+  closeLabel: string,
+): void {
   const host = ensureToastHost(position)
   while (host.children.length >= MAX_TOASTS) {
     const first = host.firstElementChild
     if (first === null) break
-    first.remove()
+    disposeToastNode(first)
   }
+
+  const duration = toastMs(seconds)
   const toast = document.createElement('div')
   toast.setAttribute('role', 'status')
-  toast.style.cssText = [
-    'pointer-events:auto',
-    'box-sizing:border-box',
-    'min-width:220px',
-    'max-width:340px',
-    'padding:10px 14px',
-    'border:1px solid var(--dsw-alias-border-l2, #30363d)',
-    'border-radius:10px',
-    // `--dsw-alias-label-tertiary` was dropped in DSH 0.2's theme token set;
-    // the tokens used here are all present in the 0.2 alias table.
-    'background:var(--dsw-alias-bg-overlay, #161b22)',
-    'color:var(--dsw-alias-label-primary, #e6edf3)',
-    'box-shadow:0 8px 24px rgba(0,0,0,0.35)',
-    'font:13px/18px system-ui,-apple-system,Segoe UI,Roboto,sans-serif',
-  ].join(';') + ';'
+  toast.setAttribute('data-tone', notification.tone)
+  toast.className = styles.toast
+  toast.style.setProperty('--tn-duration', `${duration}ms`)
+
+  const iconWrap = document.createElement('span')
+  iconWrap.className = styles.icon
+  iconWrap.appendChild(createToneIcon(notification.tone))
+
+  const content = document.createElement('div')
+  content.className = styles.content
+
   const titleEl = document.createElement('div')
-  titleEl.textContent = title
-  titleEl.style.cssText = 'font-weight:600;margin-bottom:2px;'
+  titleEl.className = styles.title
+  titleEl.textContent = notification.title
+
   const bodyEl = document.createElement('div')
-  bodyEl.textContent = body
-  bodyEl.style.cssText = [
-    'opacity:0.85',
-    'white-space:nowrap',
-    'overflow:hidden',
-    'text-overflow:ellipsis',
-  ].join(';') + ';'
-  toast.appendChild(titleEl)
-  toast.appendChild(bodyEl)
+  bodyEl.className = styles.body
+  bodyEl.textContent = notification.body
+
+  content.appendChild(titleEl)
+  content.appendChild(bodyEl)
+
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'button'
+  closeBtn.className = styles.close
+  closeBtn.setAttribute('aria-label', closeLabel)
+  closeBtn.textContent = '×'
+
+  const progress = document.createElement('div')
+  progress.className = styles.progress
+
+  toast.appendChild(iconWrap)
+  toast.appendChild(content)
+  toast.appendChild(closeBtn)
+  toast.appendChild(progress)
   host.appendChild(toast)
-  window.setTimeout(() => { toast.remove() }, toastMs(seconds))
+
+  let remainingMs = duration
+  let startedAt = Date.now()
+  let timerId: number | null = null
+
+  const remove = (): void => {
+    disposeToastNode(toast)
+  }
+
+  const startTimer = (): void => {
+    if (timerId !== null) return
+    startedAt = Date.now()
+    timerId = window.setTimeout(remove, remainingMs)
+  }
+
+  const stopTimer = (): void => {
+    if (timerId !== null) {
+      window.clearTimeout(timerId)
+      timerId = null
+    }
+  }
+
+  const onEnter = (): void => {
+    if (timerId === null) return
+    remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt))
+    stopTimer()
+  }
+
+  const onLeave = (): void => {
+    if (!toast.isConnected || timerId !== null) return
+    startTimer()
+  }
+
+  toast.addEventListener('mouseenter', onEnter)
+  toast.addEventListener('mouseleave', onLeave)
+  closeBtn.addEventListener('click', remove)
+  activeTimers.set(toast, () => {
+    stopTimer()
+    toast.removeEventListener('mouseenter', onEnter)
+    toast.removeEventListener('mouseleave', onLeave)
+  })
+
+  startTimer()
+}
+
+/** Dismiss all active toasts and remove the toast host container. */
+export function clearToasts(): void {
+  for (const cleanup of [...activeTimers.values()]) cleanup()
+  activeTimers.clear()
+  if (toastHost !== null) {
+    toastHost.remove()
+    toastHost = null
+  }
 }
 
 /** Send an OS-level notification, no-oping without permission or support. */
-function showBrowserNotification(title: string, body: string): void {
+function showBrowserNotification(notification: ResolvedNotification): void {
   if (typeof Notification === 'undefined') return
   if (Notification.permission !== 'granted') return
   try {
-    new Notification(title, { body })
+    const instance = new Notification(notification.title, {
+      body: notification.body,
+      tag: `dsh-task-notify:${notification.event.sessionId}:${notification.event.kind}`,
+    })
+    instance.onclick = () => {
+      try {
+        window.focus()
+      } catch {
+        // Non-fatal in headless/restricted environments.
+      }
+      try {
+        instance.close()
+      } catch {
+        // Non-fatal.
+      }
+    }
   } catch {
     // Some engines throw despite a granted permission (e.g. mobile); the
     // toast is already showing, so a failed OS notification is non-fatal.
@@ -228,54 +375,62 @@ function clampVolume(volume: number): number {
 }
 
 /**
- * Play a custom audio file. An empty URL falls back to the built-in two-tone;
- * an unloadable URL or an autoplay refusal degrades to silence — the toast is
- * already showing either way.
+ * Play a custom audio file. An empty or unsafe URL falls back to the built-in
+ * two-tone; an unloadable URL or an autoplay refusal degrades to silence — the
+ * toast is already showing either way.
  */
 function playCustomSound(url: string, volume: number): void {
-  if (url.trim() === '') {
+  const trimmed = url.trim()
+  if (trimmed === '' || !isSafeSoundUrl(trimmed)) {
     playTone('double', volume)
     return
   }
   try {
-    const audio = new Audio(url)
-    audio.volume = clampVolume(volume)
-    const played = audio.play()
+    const audioEl = new Audio(trimmed)
+    audioEl.volume = clampVolume(volume)
+    const played = audioEl.play()
     if (played !== undefined) void played.catch(() => { /* non-fatal; the toast already shows */ })
   } catch {
     // The engine refused the element; a missed beep is fine.
   }
 }
 
+const TONE_SCHEDULES: Record<
+  Extract<SoundMode, 'single' | 'double' | 'chime'>,
+  { notes: ReadonlyArray<readonly [number, number]>; noteDuration: number; envelopeDuration: number }
+> = {
+  single: { notes: [[0, 880]], noteDuration: 0.16, envelopeDuration: 0.24 },
+  double: { notes: [[0, 880], [0.12, 1174.66]], noteDuration: 0.16, envelopeDuration: 0.30 },
+  chime: { notes: [[0, 523.25], [0.09, 659.25], [0.18, 783.99]], noteDuration: 0.18, envelopeDuration: 0.42 },
+}
+
 /**
- * Play the built-in beep through the Web Audio API: a single 880 Hz tone or
- * the classic two-tone (880 Hz then 1174.66 Hz), scaled by `volume`.
+ * Play the built-in tone through the Web Audio API: a single 880 Hz tone,
+ * the classic two-tone (880 Hz then 1174.66 Hz), or a gentle C5-E5-G5 triad chime.
  */
-function playTone(mode: Extract<SoundMode, 'single' | 'double'>, volume: number): void {
+function playTone(mode: Extract<SoundMode, 'single' | 'double' | 'chime'>, volume: number): void {
   try {
     const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     if (Ctor === undefined) return
     if (audio === null) audio = new Ctor()
     const ctx = audio
     const peak = Math.max(0.0001, 0.16 * clampVolume(volume))
+    const spec = TONE_SCHEDULES[mode]
     void ctx.resume().then(() => {
       if (ctx.state !== 'running') return
       const now = ctx.currentTime
       const gain = ctx.createGain()
       gain.gain.setValueAtTime(0.0001, now)
       gain.gain.exponentialRampToValueAtTime(peak, now + 0.02)
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28)
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + spec.envelopeDuration)
       gain.connect(ctx.destination)
-      const schedule: ReadonlyArray<readonly [number, number]> = mode === 'single'
-        ? [[0, 880]]
-        : [[0, 880], [0.12, 1174.66]]
-      for (const [delay, freq] of schedule) {
+      for (const [delay, freq] of spec.notes) {
         const osc = ctx.createOscillator()
         osc.type = 'sine'
         osc.frequency.value = freq
         osc.connect(gain)
         osc.start(now + delay)
-        osc.stop(now + delay + 0.16)
+        osc.stop(now + delay + spec.noteDuration)
       }
     })
   } catch {
@@ -293,13 +448,28 @@ function playSound(mode: SoundMode, volume: number, url: string): void {
   playTone(mode, volume)
 }
 
+/** Preview a sound directly from the settings UI. */
+export function previewSound(mode: SoundMode, volume: number, url: string): void {
+  playSound(mode, volume, url)
+}
+
+/** Fire a realistic sample notification so the user can test toast, OS alert, and audio. */
+export function previewNotification(options: NotifyOptions, t: TaskNotifyTranslate): void {
+  notifyEvent(
+    { kind: 'turn', sessionId: 'session-preview', title: t('settings.previewSampleTitle') },
+    options,
+    t,
+  )
+}
+
 /**
  * Unlock audio on the first user gesture. Web Audio starts suspended until a
  * gesture, so a reminder that fires before the user has clicked would
  * otherwise be silent even after they enable the sound toggle.
+ * @returns a disposer removing the gesture listeners if torn down early.
  */
-export function ensureAudioUnlock(): void {
-  if (typeof document === 'undefined') return
+export function ensureAudioUnlock(): () => void {
+  if (typeof document === 'undefined') return () => {}
   const unlock = (): void => {
     // Request the OS notification permission on the first user gesture (the
     // browser only shows the prompt during a gesture). Idempotent: a no-op
@@ -325,4 +495,8 @@ export function ensureAudioUnlock(): void {
   }
   document.addEventListener('pointerdown', unlock)
   document.addEventListener('keydown', unlock)
+  return () => {
+    document.removeEventListener('pointerdown', unlock)
+    document.removeEventListener('keydown', unlock)
+  }
 }

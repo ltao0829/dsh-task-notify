@@ -5,9 +5,11 @@
  * @module @ltao0829/dsh-task-notify/client/settings
  */
 /** Which sound a reminder plays. */
-export type SoundMode = 'off' | 'single' | 'double' | 'custom';
+export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom';
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+/** When reminders should fire relative to window focus and active session. */
+export type FocusPolicy = 'always' | 'background-session' | 'unfocused';
 export interface TaskNotifySettings {
     /** Master switch. */
     enabled: boolean;
@@ -26,11 +28,17 @@ export interface TaskNotifySettings {
     review: boolean;
     /** Remind when a turn or background job fails. */
     failure: boolean;
+    /** Ignore events originating from child subagent sessions (`origin === 'subagent'`). */
+    ignoreSubagents: boolean;
     /** Also send an OS-level browser notification. */
     browser: boolean;
+    /** Show unread completion count `(N)` in the window title when unfocused or in background. */
+    titleBadge: boolean;
+    /** Focus-based suppression policy. */
+    focusPolicy: FocusPolicy;
     /** Which sound to play on a reminder. */
     soundMode: SoundMode;
-    /** Audio URL for `soundMode: 'custom'`; an empty URL falls back to the built-in two-tone. */
+    /** Audio URL for `soundMode: 'custom'`; an empty or unsafe URL falls back to the built-in two-tone. */
     soundUrl: string;
     /** Sound volume, `0`–`1`. */
     volume: number;
@@ -51,10 +59,36 @@ export interface TaskNotifySettings {
     /** Session ids that never trigger a reminder. */
     mutedSessions: string[];
 }
+/** Return a fresh copy of the default settings snapshot. */
+export declare function defaultSettings(): TaskNotifySettings;
+export declare const SETTINGS_EXPORT_FORMAT = "dsh-task-notify-settings";
+export declare const SETTINGS_EXPORT_SCHEMA_VERSION = 1;
+export declare const SETTINGS_IMPORT_MAX_BYTES: number;
+export type SettingsImportErrorCode = 'empty-file' | 'too-large' | 'invalid-json' | 'invalid-data' | 'invalid-format' | 'unsupported-version' | 'missing-settings';
+export type SettingsImportResult = {
+    ok: true;
+    settings: TaskNotifySettings;
+} | {
+    ok: false;
+    code: SettingsImportErrorCode;
+};
+/**
+ * Validate whether a custom audio URL is safe to hand to `<audio>`.
+ * Empty/whitespace strings are treated as valid (they fall back to two-tone).
+ */
+export declare function isSafeSoundUrl(url: string): boolean;
 /** Read the current settings snapshot (stable reference until a change). */
 export declare function getSettings(): TaskNotifySettings;
-/** Set one field, persist, and notify subscribers. */
+/** Set one field, sanitize, persist, and notify subscribers. */
 export declare function setSetting<K extends keyof TaskNotifySettings>(key: K, value: TaskNotifySettings[K]): void;
+/** Apply a partial settings patch atomically, sanitize, persist, and notify once. */
+export declare function setSettings(patch: Partial<TaskNotifySettings>): void;
+/** Restore every setting to its documented default. */
+export declare function resetSettings(): void;
+/** Export the current settings as a formatted JSON envelope (matches Powertools transfer style). */
+export declare function exportSettingsJson(): string;
+/** Validate and import a JSON settings backup, returning structured error codes on failure. */
+export declare function importSettingsJson(rawText: string): SettingsImportResult;
 /** Subscribe to settings changes; returns the disposer. */
 export declare function subscribeSettings(listener: () => void): () => void;
 /**

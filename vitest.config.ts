@@ -20,14 +20,15 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'lcov'],
       include: ['src/**'],
-      // Track the measured coverage with about one point of slack
-      // (2026-10-02: 78.6 statements / 69.85 branches / 91.35 functions /
-      // 82.3 lines). Raise-only: never lower these.
+      exclude: ['**/*.d.ts'],
+      // Track the measured coverage with about two points of slack
+      // (measured: 91.38 statements / 82.6 branches / 92.56 functions /
+      // 95.09 lines). Raise-only: never lower these.
       thresholds: {
-        statements: 77,
-        branches: 68,
+        statements: 89,
+        branches: 80,
         functions: 90,
-        lines: 81,
+        lines: 93,
       },
     },
   },
