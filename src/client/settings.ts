@@ -283,17 +283,36 @@ export function getSettings(): TaskNotifySettings {
   return current
 }
 
-/** Set one field, sanitize, persist, and notify subscribers. */
+/** POST target of the host native backend's settings bridge. */
+const NATIVE_BRIDGE_PATH = '/api/task-notify/settings'
+
+/** Best-effort push of the current settings to the host native backend. */
+function pushSettingsToNative(settings: TaskNotifySettings): void {
+  if (typeof fetch !== 'function') return
+  try {
+    void Promise.resolve(fetch(NATIVE_BRIDGE_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ settings }),
+    })).catch(() => {})
+  } catch {
+    // No bridge (headless host) or transient failure; local behavior continues.
+  }
+}
+
+/** Set one field, sanitize, persist, sync to native host if present, and notify subscribers. */
 export function setSetting<K extends keyof TaskNotifySettings>(key: K, value: TaskNotifySettings[K]): void {
   current = sanitize({ ...current, [key]: value })
   persist()
+  pushSettingsToNative(current)
   emit()
 }
 
-/** Apply a partial settings patch atomically, sanitize, persist, and notify once. */
+/** Apply a partial settings patch atomically, sanitize, persist, sync to native host if present, and notify once. */
 export function setSettings(patch: Partial<TaskNotifySettings>): void {
   current = sanitize({ ...current, ...patch })
   persist()
+  pushSettingsToNative(current)
   emit()
 }
 
@@ -301,6 +320,7 @@ export function setSettings(patch: Partial<TaskNotifySettings>): void {
 export function resetSettings(): void {
   current = defaultSettings()
   persist()
+  pushSettingsToNative(current)
   emit()
 }
 
@@ -348,6 +368,7 @@ export function importSettingsJson(rawText: string): SettingsImportResult {
   const next = sanitize(rawSettings as Partial<TaskNotifySettings>)
   current = next
   persist()
+  pushSettingsToNative(current)
   emit()
   return { ok: true, settings: next }
 }

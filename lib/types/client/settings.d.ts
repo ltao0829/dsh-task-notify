@@ -79,9 +79,9 @@ export type SettingsImportResult = {
 export declare function isSafeSoundUrl(url: string): boolean;
 /** Read the current settings snapshot (stable reference until a change). */
 export declare function getSettings(): TaskNotifySettings;
-/** Set one field, sanitize, persist, and notify subscribers. */
+/** Set one field, sanitize, persist, sync to native host if present, and notify subscribers. */
 export declare function setSetting<K extends keyof TaskNotifySettings>(key: K, value: TaskNotifySettings[K]): void;
-/** Apply a partial settings patch atomically, sanitize, persist, and notify once. */
+/** Apply a partial settings patch atomically, sanitize, persist, sync to native host if present, and notify once. */
 export declare function setSettings(patch: Partial<TaskNotifySettings>): void;
 /** Restore every setting to its documented default. */
 export declare function resetSettings(): void;
