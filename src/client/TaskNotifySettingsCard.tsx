@@ -10,8 +10,13 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import {
+  fetchWebhookSummary,
   getHostBridgeStatus,
+  getWebhookSummary,
+  saveWebhookConfig,
   subscribeHostBridgeStatus,
+  subscribeWebhookSummary,
+  testWebhookDelivery,
   triggerHostTestNotification,
 } from './host-bridge.ts'
 import type { SettingsCardKey, TaskNotifyTranslate } from './locales.ts'
@@ -39,6 +44,19 @@ import {
   MAX_STALL_MINUTES,
   MAX_TOOL_ERROR_STREAK,
 } from '../shared/watchdog.ts'
+import {
+  clampEscalationDelayMinutes,
+  clampEscalationMaxAttempts,
+  clampEscalationRepeatMinutes,
+  ESCALATION_DELAY_MAX_MINUTES,
+  ESCALATION_DELAY_MIN_MINUTES,
+  ESCALATION_MAX_ATTEMPTS_MAX,
+  ESCALATION_MAX_ATTEMPTS_MIN,
+  ESCALATION_REPEAT_MAX_MINUTES,
+  ESCALATION_REPEAT_MIN_MINUTES,
+  type EscalationScope,
+  type WebhookFormat,
+} from '../shared/escalation.ts'
 import { clearInbox, getInboxEntries, markInboxRead, subscribeInbox } from './inbox.ts'
 import {
   exportSettingsJson,
@@ -89,6 +107,8 @@ type BooleanSettingKey =
   | 'failure'
   | 'anomaly'
   | 'ignoreSubagents'
+  | 'escalationEnabled'
+  | 'escalationRepeatLocalOs'
   | 'browser'
   | 'titleBadge'
 
@@ -160,6 +180,21 @@ const RULE_ACTION_OPTIONS: ReadonlyArray<{ value: RuleAction; label: SettingsCar
   { value: 'toast-only', label: 'settings.ruleActionToastOnly' },
   { value: 'standard', label: 'settings.ruleActionStandard' },
   { value: 'urgent', label: 'settings.ruleActionUrgent' },
+]
+
+const ESCALATION_SCOPE_OPTIONS: ReadonlyArray<{ value: EscalationScope; label: SettingsCardKey }> = [
+  { value: 'urgent-only', label: 'settings.escalationScopeUrgentOnly' },
+  { value: 'important', label: 'settings.escalationScopeImportant' },
+  { value: 'all', label: 'settings.escalationScopeAll' },
+]
+
+const WEBHOOK_FORMAT_OPTIONS: ReadonlyArray<{ value: WebhookFormat; label: SettingsCardKey }> = [
+  { value: 'generic', label: 'settings.webhookFormatGeneric' },
+  { value: 'bark', label: 'settings.webhookFormatBark' },
+  { value: 'feishu', label: 'settings.webhookFormatFeishu' },
+  { value: 'dingtalk', label: 'settings.webhookFormatDingtalk' },
+  { value: 'wecom', label: 'settings.webhookFormatWecom' },
+  { value: 'slack', label: 'settings.webhookFormatSlack' },
 ]
 
 const MIN_SECONDS = 3
@@ -262,6 +297,7 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
   const t = props.t as TaskNotifyTranslate
   const settings = useSyncExternalStore(subscribeSettings, getSettings)
   const hostStatus = useSyncExternalStore(subscribeHostBridgeStatus, getHostBridgeStatus)
+  const webhookSummary = useSyncExternalStore(subscribeWebhookSummary, getWebhookSummary)
   const inboxEntries = useSyncExternalStore(subscribeInbox, getInboxEntries)
   // DSH runtime supplies `useSessions` consistently; unit tests without the
   // full DSH provider omit it. The presence check stays invariant per mount.
@@ -274,7 +310,16 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
   const [activeTemplateTarget, setActiveTemplateTarget] = useState<'title' | 'body'>('body')
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>('all')
   const [configFeedback, setConfigFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
+  const [webhookUrlDraft, setWebhookUrlDraft] = useState('')
+  const [webhookSecretDraft, setWebhookSecretDraft] = useState('')
+  const [webhookFormatOverride, setWebhookFormatOverride] = useState<WebhookFormat | null>(null)
+  const [webhookFeedback, setWebhookFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
   const importInputRef = useRef<HTMLInputElement | null>(null)
+  const effectiveWebhookFormat: WebhookFormat = webhookFormatOverride ?? webhookSummary?.format ?? 'generic'
+
+  useEffect(() => {
+    if (webhookSummary === null) void fetchWebhookSummary()
+  }, [])
   const digest = buildCatchUpDigest(inboxEntries)
   const visibleInbox = inboxEntries
     .filter((entry) => {
@@ -995,6 +1040,257 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
             />
           </div>
         </div>
+      </Card>
+
+      <Card title={t('settings.group.escalation')} disabled={!settings.enabled}>
+        <SwitchRow
+          settingKey="escalationEnabled"
+          label={t('settings.escalationEnabled')}
+          hint={t('settings.escalationEnabledHint')}
+          checked={settings.escalationEnabled}
+          onToggle={(on) => setSetting('escalationEnabled', on)}
+        />
+
+        {settings.escalationEnabled ? (
+          <>
+            <div className={`${styles.fieldBlock} ${styles.subRow}`}>
+              <div className={styles.fieldTop}>
+                <span className={styles.rowText}>
+                  <label className={styles.label} htmlFor="tn-escalation-delay">{t('settings.escalationDelayMinutes')}</label>
+                  <span className={styles.hint}>{t('settings.escalationDelayMinutesHint')}</span>
+                </span>
+                <input
+                  id="tn-escalation-delay"
+                  type="number"
+                  data-setting="escalationDelayMinutes"
+                  className={`${styles.input} ${styles.numberInput}`}
+                  min={ESCALATION_DELAY_MIN_MINUTES}
+                  max={ESCALATION_DELAY_MAX_MINUTES}
+                  step={1}
+                  value={settings.escalationDelayMinutes}
+                  onChange={(event) => {
+                    if (event.target.value === '') return
+                    const parsed = Number(event.target.value)
+                    if (Number.isFinite(parsed)) {
+                      setSetting('escalationDelayMinutes', clampEscalationDelayMinutes(parsed))
+                    }
+                  }}
+                />
+              </div>
+
+              <div className={styles.fieldTop}>
+                <span className={styles.rowText}>
+                  <label className={styles.label} htmlFor="tn-escalation-repeat">{t('settings.escalationRepeatMinutes')}</label>
+                  <span className={styles.hint}>{t('settings.escalationRepeatMinutesHint')}</span>
+                </span>
+                <input
+                  id="tn-escalation-repeat"
+                  type="number"
+                  data-setting="escalationRepeatMinutes"
+                  className={`${styles.input} ${styles.numberInput}`}
+                  min={ESCALATION_REPEAT_MIN_MINUTES}
+                  max={ESCALATION_REPEAT_MAX_MINUTES}
+                  step={1}
+                  value={settings.escalationRepeatMinutes}
+                  onChange={(event) => {
+                    if (event.target.value === '') return
+                    const parsed = Number(event.target.value)
+                    if (Number.isFinite(parsed)) {
+                      setSetting('escalationRepeatMinutes', clampEscalationRepeatMinutes(parsed))
+                    }
+                  }}
+                />
+              </div>
+
+              <div className={styles.fieldTop}>
+                <span className={styles.rowText}>
+                  <label className={styles.label} htmlFor="tn-escalation-max">{t('settings.escalationMaxAttempts')}</label>
+                  <span className={styles.hint}>{t('settings.escalationMaxAttemptsHint')}</span>
+                </span>
+                <input
+                  id="tn-escalation-max"
+                  type="number"
+                  data-setting="escalationMaxAttempts"
+                  className={`${styles.input} ${styles.numberInput}`}
+                  min={ESCALATION_MAX_ATTEMPTS_MIN}
+                  max={ESCALATION_MAX_ATTEMPTS_MAX}
+                  step={1}
+                  value={settings.escalationMaxAttempts}
+                  onChange={(event) => {
+                    if (event.target.value === '') return
+                    const parsed = Number(event.target.value)
+                    if (Number.isFinite(parsed)) {
+                      setSetting('escalationMaxAttempts', clampEscalationMaxAttempts(parsed))
+                    }
+                  }}
+                />
+              </div>
+
+              <div className={styles.fieldTop}>
+                <span className={styles.rowText}>
+                  <label className={styles.label} htmlFor="tn-escalation-scope">{t('settings.escalationScope')}</label>
+                  <span className={styles.hint}>{t('settings.escalationScopeHint')}</span>
+                </span>
+                <select
+                  id="tn-escalation-scope"
+                  data-setting="escalationScope"
+                  className={styles.select}
+                  value={settings.escalationScope}
+                  onChange={(event) => setSetting('escalationScope', event.target.value as EscalationScope)}
+                >
+                  {ESCALATION_SCOPE_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>{t(option.label)}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <SwitchRow
+              settingKey="escalationRepeatLocalOs"
+              label={t('settings.escalationRepeatLocalOs')}
+              hint={t('settings.escalationRepeatLocalOsHint')}
+              checked={settings.escalationRepeatLocalOs}
+              sub
+              onToggle={(on) => setSetting('escalationRepeatLocalOs', on)}
+            />
+
+            <div className={`${styles.fieldBlock} ${styles.subRow}`}>
+              <div className={styles.fieldTop}>
+                <span className={styles.rowText}>
+                  <span className={styles.label}>{t('settings.webhookTitle')}</span>
+                  <span className={styles.hint}>{t('settings.webhookHint')}</span>
+                </span>
+              </div>
+
+              <div className={styles.inboxSummary} data-testid="tn-webhook-status">
+                <span className={styles.pill} data-tone={webhookSummary?.configured ? 'ok' : 'muted'}>
+                  <span className={styles.pillDot} />
+                  {webhookSummary?.configured
+                    ? `${t('settings.webhookStatusConfigured')}: ${webhookSummary.maskedUrl}`
+                    : t('settings.webhookStatusEmpty')}
+                </span>
+                {webhookSummary?.hasSecret ? (
+                  <span className={styles.pill} data-tone="ok">
+                    {t('settings.webhookSecretPresent')}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className={styles.fieldTop}>
+                <label className={styles.label} htmlFor="tn-webhook-format">{t('settings.webhookFormat')}</label>
+                <select
+                  id="tn-webhook-format"
+                  data-webhook-field="format"
+                  className={styles.select}
+                  value={effectiveWebhookFormat}
+                  onChange={(event) => setWebhookFormatOverride(event.target.value as WebhookFormat)}
+                >
+                  {WEBHOOK_FORMAT_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>{t(option.label)}</option>
+                  ))}
+                </select>
+              </div>
+
+              <label className={styles.label} htmlFor="tn-webhook-url">{t('settings.webhookUrlLabel')}</label>
+              <input
+                id="tn-webhook-url"
+                type="url"
+                data-webhook-field="url"
+                className={styles.input}
+                placeholder="https://example.com/webhook"
+                value={webhookUrlDraft}
+                onChange={(event) => setWebhookUrlDraft(event.target.value)}
+              />
+
+              <label className={styles.label} htmlFor="tn-webhook-secret">{t('settings.webhookSecretLabel')}</label>
+              <input
+                id="tn-webhook-secret"
+                type="password"
+                data-webhook-field="secret"
+                className={styles.input}
+                placeholder={t('settings.webhookSecretPlaceholder')}
+                value={webhookSecretDraft}
+                onChange={(event) => setWebhookSecretDraft(event.target.value)}
+              />
+
+              <div className={styles.controlsInline}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnPrimary}`}
+                  data-action="webhook-save"
+                  onClick={() => {
+                    void (async () => {
+                      const res = await saveWebhookConfig({
+                        ...(webhookUrlDraft.trim() ? { url: webhookUrlDraft.trim() } : {}),
+                        ...(webhookSecretDraft.trim() ? { secret: webhookSecretDraft.trim() } : {}),
+                        format: effectiveWebhookFormat,
+                      })
+                      if (res.ok) {
+                        setWebhookUrlDraft('')
+                        setWebhookSecretDraft('')
+                        setWebhookFormatOverride(null)
+                        setWebhookFeedback({ tone: 'ok', text: t('settings.webhookSaved') })
+                      } else {
+                        setWebhookFeedback({ tone: 'error', text: res.error ?? 'Error' })
+                      }
+                    })()
+                  }}
+                >
+                  {t('settings.webhookSave')}
+                </button>
+                <button
+                  type="button"
+                  className={styles.btn}
+                  data-action="webhook-test"
+                  onClick={() => {
+                    void (async () => {
+                      const res = await testWebhookDelivery()
+                      if (res.ok) {
+                        setWebhookFeedback({ tone: 'ok', text: t('settings.webhookTested') })
+                      } else {
+                        setWebhookFeedback({ tone: 'error', text: res.error ?? 'Error' })
+                      }
+                    })()
+                  }}
+                >
+                  {t('settings.webhookTest')}
+                </button>
+                {webhookSummary?.configured ? (
+                  <button
+                    type="button"
+                    className={styles.btn}
+                    data-action="webhook-clear"
+                    onClick={() => {
+                      void (async () => {
+                        const res = await saveWebhookConfig({ clearUrl: true, clearSecret: true })
+                        if (res.ok) {
+                          setWebhookUrlDraft('')
+                          setWebhookSecretDraft('')
+                          setWebhookFeedback({ tone: 'ok', text: t('settings.webhookCleared') })
+                        } else {
+                          setWebhookFeedback({ tone: 'error', text: res.error ?? 'Error' })
+                        }
+                      })()
+                    }}
+                  >
+                    {t('settings.webhookClear')}
+                  </button>
+                ) : null}
+              </div>
+
+              {webhookFeedback !== null ? (
+                <div
+                  className={styles.statusText}
+                  data-tone={webhookFeedback.tone}
+                  role={webhookFeedback.tone === 'error' ? 'alert' : 'status'}
+                  data-testid="tn-webhook-feedback"
+                >
+                  {webhookFeedback.text}
+                </div>
+              ) : null}
+            </div>
+          </>
+        ) : null}
       </Card>
 
       <Card title={t('settings.group.channels')} disabled={!settings.enabled}>

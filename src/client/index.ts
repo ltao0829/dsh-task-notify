@@ -39,7 +39,13 @@ import {
 } from '../shared/inbox.ts'
 import { evaluateRules, type RuleDecision } from '../shared/rules.ts'
 import { createSessionWatchdog, WATCHDOG_TICK_MS } from '../shared/watchdog.ts'
-import { getHostBridgeStatus, probeHostBridge, pushSettingsToHost } from './host-bridge.ts'
+import {
+  fetchWebhookSummary,
+  getHostBridgeStatus,
+  mirrorEscalationEvent,
+  probeHostBridge,
+  pushSettingsToHost,
+} from './host-bridge.ts'
 import { getInboxEntries, markInboxRead, recordInboxEntry, syncInboxFromHost } from './inbox.ts'
 import { ensureAudioUnlock, notifyEvent, resolveNotification, type NotifyOptions } from './notify.ts'
 import { NS, en, zh } from './locales.ts'
@@ -135,6 +141,7 @@ export function apply(ctx: Context): void {
   const initialLang = localeSnapshot?.active === 'zh' ? 'zh' : 'en'
   pushSettingsToHost(getSettings(), initialLang)
   void probeHostBridge()
+  void fetchWebhookSummary()
   void syncInboxFromHost()
 
   const activeLocaleLang = (): 'zh' | 'en' => {
@@ -242,6 +249,17 @@ export function apply(ctx: Context): void {
       matchedRuleId: decision.matchedRuleId,
       status: focused && isMain ? 'read' : 'unread',
     })
+
+    if (cfg.escalationEnabled && event.kind === 'review' && !(focused && isMain)) {
+      mirrorEscalationEvent({
+        kind: 'review',
+        sessionId: event.sessionId,
+        title: resolved.title,
+        body: resolved.body,
+        cwd: event.cwd,
+        priority: decision.priority,
+      })
+    }
 
     if (!decision.bypassFocus && suppressedByFocus(cfg, isMain)) return
     deliveryCoalescer.push({

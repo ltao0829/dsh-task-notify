@@ -4,6 +4,7 @@
  * @module @ltao0829/dsh-task-notify/host/bridge
  */
 import { type HostBridgeLang, type HostBridgeStatus, type NativeNotifyBackend } from '../shared/bridge.ts';
+import type { WebhookSummary } from '../shared/escalation.ts';
 import type { CatchUpDigest, InboxEntry } from '../shared/inbox.ts';
 export interface BridgeRouteSpec {
     path: string;
@@ -37,6 +38,23 @@ export interface HostBridgeHandlers {
         sessionId?: string;
     }) => InboxSnapshotPayload;
     onInboxClear: () => InboxSnapshotPayload;
+    getWebhookSummary: () => WebhookSummary;
+    onWebhookConfig: (payload: Record<string, unknown>) => {
+        ok: boolean;
+        error?: string;
+        summary: WebhookSummary;
+    };
+    onWebhookTest: () => Promise<{
+        ok: boolean;
+        status?: number;
+        error?: string;
+        summary: WebhookSummary;
+    }>;
+    onEscalationEvent: (payload: Record<string, unknown>) => {
+        ok: boolean;
+        error?: string;
+        entry?: InboxEntry;
+    };
 }
 /**
  * Register `/api/task-notify/status`, `/api/task-notify/settings`, and

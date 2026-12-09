@@ -56,6 +56,12 @@ describe('task-notify settings store', () => {
       toolErrorStreak: 4,
       compactionBurst: 3,
       pendingStaleMinutes: 5,
+      escalationEnabled: false,
+      escalationDelayMinutes: 5,
+      escalationRepeatMinutes: 15,
+      escalationMaxAttempts: 2,
+      escalationScope: 'important',
+      escalationRepeatLocalOs: true,
       rules: [],
     } satisfies TaskNotifySettings)
   })

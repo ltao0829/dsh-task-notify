@@ -14,6 +14,19 @@ import {
   clampCoalesceWindowSeconds,
 } from './inbox.ts'
 import {
+  BRIDGE_ESCALATION_EVENT_PATH,
+  BRIDGE_WEBHOOK_PATH,
+  BRIDGE_WEBHOOK_TEST_PATH,
+  clampEscalationDelayMinutes,
+  clampEscalationMaxAttempts,
+  clampEscalationRepeatMinutes,
+  DEFAULT_ESCALATION_DELAY_MINUTES,
+  DEFAULT_ESCALATION_MAX_ATTEMPTS,
+  DEFAULT_ESCALATION_REPEAT_MINUTES,
+  normalizeEscalationScope,
+  type EscalationScope,
+} from './escalation.ts'
+import {
   clampMinDurationSeconds,
   sanitizeRoutingRules,
   type RoutingRule,
@@ -33,7 +46,14 @@ import {
 export const BRIDGE_STATUS_PATH = '/api/task-notify/status'
 export const BRIDGE_SETTINGS_PATH = '/api/task-notify/settings'
 export const BRIDGE_TEST_PATH = '/api/task-notify/test'
-export { BRIDGE_INBOX_PATH, BRIDGE_INBOX_ACK_PATH, BRIDGE_INBOX_CLEAR_PATH }
+export {
+  BRIDGE_INBOX_PATH,
+  BRIDGE_INBOX_ACK_PATH,
+  BRIDGE_INBOX_CLEAR_PATH,
+  BRIDGE_WEBHOOK_PATH,
+  BRIDGE_WEBHOOK_TEST_PATH,
+  BRIDGE_ESCALATION_EVENT_PATH,
+}
 
 /** Bridge wire protocol version returned by the status endpoint. */
 export const BRIDGE_PROTOCOL_VERSION = 1
@@ -84,6 +104,12 @@ export interface HostBridgeSettings {
   toolErrorStreak: number
   compactionBurst: number
   pendingStaleMinutes: number
+  escalationEnabled: boolean
+  escalationDelayMinutes: number
+  escalationRepeatMinutes: number
+  escalationMaxAttempts: number
+  escalationScope: EscalationScope
+  escalationRepeatLocalOs: boolean
   rules: RoutingRule[]
 }
 
@@ -109,6 +135,12 @@ export const DEFAULT_HOST_SETTINGS: HostBridgeSettings = {
   toolErrorStreak: DEFAULT_TOOL_ERROR_STREAK,
   compactionBurst: DEFAULT_COMPACTION_BURST,
   pendingStaleMinutes: DEFAULT_PENDING_STALE_MINUTES,
+  escalationEnabled: false,
+  escalationDelayMinutes: DEFAULT_ESCALATION_DELAY_MINUTES,
+  escalationRepeatMinutes: DEFAULT_ESCALATION_REPEAT_MINUTES,
+  escalationMaxAttempts: DEFAULT_ESCALATION_MAX_ATTEMPTS,
+  escalationScope: 'important',
+  escalationRepeatLocalOs: true,
   rules: [],
 }
 
@@ -192,6 +224,12 @@ export function sanitizeHostSettings(raw: unknown): HostBridgeSettings | undefin
     toolErrorStreak: clampToolErrorStreak(src.toolErrorStreak),
     compactionBurst: clampCompactionBurst(src.compactionBurst),
     pendingStaleMinutes: clampPendingStaleMinutes(src.pendingStaleMinutes),
+    escalationEnabled: bool('escalationEnabled', DEFAULT_HOST_SETTINGS.escalationEnabled),
+    escalationDelayMinutes: clampEscalationDelayMinutes(src.escalationDelayMinutes),
+    escalationRepeatMinutes: clampEscalationRepeatMinutes(src.escalationRepeatMinutes),
+    escalationMaxAttempts: clampEscalationMaxAttempts(src.escalationMaxAttempts),
+    escalationScope: normalizeEscalationScope(src.escalationScope),
+    escalationRepeatLocalOs: bool('escalationRepeatLocalOs', DEFAULT_HOST_SETTINGS.escalationRepeatLocalOs),
     rules: sanitizeRoutingRules(src.rules),
   }
 }

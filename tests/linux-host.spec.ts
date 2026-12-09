@@ -258,12 +258,15 @@ describe('Linux host notification backend', () => {
     }) as (() => Promise<void>) | undefined
 
     expect([...routes.keys()].sort()).toEqual([
+      '/api/task-notify/escalation/event',
       '/api/task-notify/inbox',
       '/api/task-notify/inbox/ack',
       '/api/task-notify/inbox/clear',
       '/api/task-notify/settings',
       '/api/task-notify/status',
       '/api/task-notify/test',
+      '/api/task-notify/webhook',
+      '/api/task-notify/webhook/test',
     ])
     await disposer?.()
     expect(routes.size).toBe(0)
@@ -690,5 +693,119 @@ describe('Linux host notification backend', () => {
       data: { error: { name: 'run_command', code: 'ERR' } },
     })
     expect(spawnCalls).toHaveLength(3)
+  })
+
+  it('escalates unattended failures and mirrored reviews over Host OS and HMAC webhook until acked', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 9, 2, 16, 0, 0))
+    const deliveredWebhooks: Array<{ url: string; headers: Record<string, string>; body: string }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        deliveredWebhooks.push({
+          url: String(url),
+          headers: (init?.headers ?? {}) as Record<string, string>,
+          body: String(init?.body ?? ''),
+        })
+        return new Response('ok', { status: 200 })
+      }),
+    )
+
+    const host = await setupHost()
+    const webhookRoute = host.routes.get('/api/task-notify/webhook')!
+    const webhookTestRoute = host.routes.get('/api/task-notify/webhook/test')!
+    const escalationEventRoute = host.routes.get('/api/task-notify/escalation/event')!
+    const ackRoute = host.routes.get('/api/task-notify/inbox/ack')!
+
+    expect(webhookRoute.methods).toEqual(['GET', 'POST'])
+
+    // Reject invalid remote HTTP webhook config and keep 400 on test when unconfigured.
+    const badCfg = await webhookRoute.fetch(new Request('http://localhost/api/task-notify/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'http://example.com/hook' }),
+    }))
+    expect(badCfg.status).toBe(400)
+    const testUnconf = await webhookTestRoute.fetch(new Request('http://localhost/api/task-notify/webhook/test', {
+      method: 'POST',
+    }))
+    expect(testUnconf.status).toBe(400)
+
+    // Save valid loopback HTTPS/http webhook + HMAC secret, then verify GET masks secret.
+    const saveRes = await webhookRoute.fetch(new Request('http://localhost/api/task-notify/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        url: 'http://127.0.0.1:9876/hooks/abcd9999',
+        secret: 'host-secret-xyz',
+        format: 'slack',
+      }),
+    }))
+    expect(saveRes.status).toBe(200)
+    const getRes = await webhookRoute.fetch(new Request('http://localhost/api/task-notify/webhook', {
+      method: 'GET',
+    }))
+    const getBody = await getRes.json() as {
+      ok: boolean
+      summary: { configured: boolean; maskedUrl: string; hasSecret: boolean; format: string }
+    }
+    expect(getBody.summary).toMatchObject({
+      configured: true,
+      maskedUrl: 'http://127.0.0.1:9876/****9999',
+      hasSecret: true,
+      format: 'slack',
+    })
+    expect(JSON.stringify(getBody)).not.toContain('host-secret-xyz')
+
+    // Webhook test delivers immediately with HMAC header.
+    const testRes = await webhookTestRoute.fetch(new Request('http://localhost/api/task-notify/webhook/test', {
+      method: 'POST',
+    }))
+    expect(testRes.status).toBe(200)
+    expect(deliveredWebhooks).toHaveLength(1)
+    expect(deliveredWebhooks[0]!.headers['x-dsh-task-notify-signature']).toMatch(/^sha256=[0-9a-f]{64}$/)
+
+    // Enable escalation: delay 1 min, repeat 1 min, maxAttempts 2.
+    await postSettings(host.route!, {
+      lang: 'zh',
+      settings: {
+        escalationEnabled: true,
+        escalationDelayMinutes: 1,
+        escalationRepeatMinutes: 1,
+        escalationMaxAttempts: 2,
+        escalationScope: 'important',
+        escalationRepeatLocalOs: true,
+      },
+    })
+
+    // Mirror an unattended client review event.
+    const mirrorRes = await escalationEventRoute.fetch(new Request('http://localhost/api/task-notify/escalation/event', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'review',
+        sessionId: 'sess-review-1',
+        title: '需要你的审核',
+        body: 'Deploy plan approval',
+        priority: 'high',
+      }),
+    }))
+    expect(mirrorRes.status).toBe(200)
+
+    // Advance 60s -> tier 1 triggers both Host OS repeat and webhook POST.
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(spawnCalls).toHaveLength(1)
+    expect(spawnCalls[0].args.slice(-2)[0]).toBe('[1/2] 需要你的审核')
+    expect(deliveredWebhooks).toHaveLength(2)
+
+    // Ack before tier 2 -> prevents tier 2 from ever firing.
+    await ackRoute.fetch(new Request('http://localhost/api/task-notify/inbox/ack', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'sess-review-1' }),
+    }))
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(spawnCalls).toHaveLength(1)
+    expect(deliveredWebhooks).toHaveLength(2)
   })
 })

@@ -17,6 +17,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { registerHostBridge, type ConnectionFetchService } from './host/bridge.ts'
 import { createHostInboxStore } from './host/inbox-store.ts'
+import { createHostWebhookStore } from './host/webhook.ts'
 import {
   isSupportedNativePlatform,
   nativeBackendForPlatform,
@@ -31,12 +32,19 @@ import {
   type HostBridgeLang,
   type HostBridgeSettings,
 } from './shared/bridge.ts'
+import { createEscalationEngine } from './shared/escalation.ts'
 import {
   createBurstCoalescer,
   summarizeBurstBatch,
   type BurstSummaryItem,
 } from './shared/inbox.ts'
-import { evaluateRules, formatDuration, pathBasename } from './shared/rules.ts'
+import {
+  evaluateRules,
+  formatDuration,
+  pathBasename,
+  type AlertPriority,
+  type RuleEventKind,
+} from './shared/rules.ts'
 import {
   createSessionWatchdog,
   WATCHDOG_TICK_MS,
@@ -162,6 +170,8 @@ export function apply(ctx: Context): void {
   /** Session ids with a live agent turn and start timestamps (no baseline = no completion event). */
   const runningSince = new Map<string, number>()
   const inboxStore = createHostInboxStore()
+  const webhookStore = createHostWebhookStore()
+  const escalationEngine = createEscalationEngine()
   const coalescer = createBurstCoalescer<BurstSummaryItem>({
     getWindowMs: () => settings.coalesceWindowSeconds * 1000,
     isUrgent: (item) => item.priority === 'high' || item.priority === 'critical',
@@ -330,12 +340,62 @@ export function apply(ctx: Context): void {
     },
   })
 
+  const runEscalationTick = (): void => {
+    const triggers = escalationEngine.tick(
+      inboxStore.list().filter((entry) => entry.status === 'unread'),
+      {
+        enabled: settings.enabled && settings.escalationEnabled,
+        delayMinutes: settings.escalationDelayMinutes,
+        repeatMinutes: settings.escalationRepeatMinutes,
+        maxAttempts: settings.escalationMaxAttempts,
+        scope: settings.escalationScope,
+      },
+    )
+    if (triggers.length === 0) return
+
+    const hostNativeAvailable = isSupportedNativePlatform(process.platform)
+    const allowOs = settings.escalationRepeatLocalOs && shouldHostSendNativeNotification({
+      enabled: settings.enabled,
+      browser: settings.browser,
+      osChannel: settings.osChannel,
+      hostNativeAvailable,
+    })
+    const quiet = isQuietWindow(settings)
+    const webhookConfigured = webhookStore.getSummary().configured
+
+    for (const trigger of triggers) {
+      const escalatedTitle = `[${trigger.attempt}/${trigger.maxAttempts}] ${trigger.entry.title}`
+      if (allowOs && (!quiet || trigger.entry.priority === 'critical')) {
+        sendNativeNotification(escalatedTitle, trigger.entry.body, process.platform)
+      }
+      if (webhookConfigured) {
+        void webhookStore.deliver({
+          eventId: trigger.entry.id,
+          title: escalatedTitle,
+          body: trigger.entry.body,
+          kind: trigger.entry.kind,
+          priority: trigger.entry.priority,
+          sessionId: trigger.entry.sessionId,
+          cwd: trigger.entry.cwd,
+          attempt: trigger.attempt,
+          maxAttempts: trigger.maxAttempts,
+          createdAt: trigger.entry.createdAt,
+          escalatedAt: trigger.escalatedAt,
+        })
+      }
+    }
+  }
+
   const startWatchdogTimer = (): (() => void) => {
-    const timer = setInterval(() => watchdog.tick(), WATCHDOG_TICK_MS)
+    const timer = setInterval(() => {
+      watchdog.tick()
+      runEscalationTick()
+    }, WATCHDOG_TICK_MS)
     timer.unref?.()
     return () => {
       clearInterval(timer)
       watchdog.clear()
+      escalationEngine.clear()
     }
   }
   if (typeof hostCtx.effect === 'function') {
@@ -457,12 +517,59 @@ export function apply(ctx: Context): void {
       },
       getInbox: () => ({ entries: inboxStore.list(), digest: inboxStore.digest() }),
       onInboxAck: (filter) => {
+        escalationEngine.ack(filter)
         const entries = inboxStore.ack(filter)
         return { entries, digest: inboxStore.digest() }
       },
       onInboxClear: () => {
+        escalationEngine.clear()
         const entries = inboxStore.clear()
         return { entries, digest: inboxStore.digest() }
+      },
+      getWebhookSummary: () => webhookStore.getSummary(),
+      onWebhookConfig: (payload) => webhookStore.configure({
+        url: typeof payload.url === 'string' ? payload.url : undefined,
+        secret: typeof payload.secret === 'string' ? payload.secret : undefined,
+        format: payload.format,
+        clearUrl: payload.clearUrl === true,
+        clearSecret: payload.clearSecret === true,
+      }),
+      onWebhookTest: () => webhookStore.deliver({
+        eventId: `test-${Date.now()}`,
+        title: t('testTitle'),
+        body: t('testBody'),
+        kind: 'turn',
+        priority: 'normal',
+        sessionId: 'test-session',
+        attempt: 1,
+        maxAttempts: 1,
+        createdAt: Date.now(),
+        escalatedAt: Date.now(),
+        isTest: true,
+      }),
+      onEscalationEvent: (payload) => {
+        const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
+        if (!sessionId) return { ok: false, error: 'missing sessionId' }
+        const validKinds = new Set<RuleEventKind>(['turn', 'job', 'review', 'failure', 'anomaly'])
+        const kind: RuleEventKind = validKinds.has(payload.kind as RuleEventKind)
+          ? (payload.kind as RuleEventKind)
+          : 'review'
+        const validPriorities = new Set<AlertPriority>(['low', 'normal', 'high', 'critical'])
+        const priority: AlertPriority = validPriorities.has(payload.priority as AlertPriority)
+          ? (payload.priority as AlertPriority)
+          : 'high'
+        const title = typeof payload.title === 'string' && payload.title.trim() ? payload.title : t('turn')
+        const body = typeof payload.body === 'string' ? payload.body : sessionId
+        const entry = inboxStore.add({
+          kind,
+          sessionId,
+          title,
+          body,
+          ...(typeof payload.cwd === 'string' && payload.cwd ? { cwd: payload.cwd } : {}),
+          priority,
+          count: 1,
+        })
+        return { ok: true, entry }
       },
     })
   }

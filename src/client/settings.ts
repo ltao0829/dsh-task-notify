@@ -28,12 +28,22 @@ import {
   DEFAULT_STALL_MINUTES,
   DEFAULT_TOOL_ERROR_STREAK,
 } from '../shared/watchdog.ts'
+import {
+  clampEscalationDelayMinutes,
+  clampEscalationMaxAttempts,
+  clampEscalationRepeatMinutes,
+  DEFAULT_ESCALATION_DELAY_MINUTES,
+  DEFAULT_ESCALATION_MAX_ATTEMPTS,
+  DEFAULT_ESCALATION_REPEAT_MINUTES,
+  normalizeEscalationScope,
+  type EscalationScope,
+} from '../shared/escalation.ts'
 import { pushSettingsToHost } from './host-bridge.ts'
 
 /** Which sound a reminder plays. */
 export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom'
 
-export type { OsChannelMode, RoutingRule, RuleAction, RuleEventKind }
+export type { EscalationScope, OsChannelMode, RoutingRule, RuleAction, RuleEventKind }
 
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left'
@@ -105,6 +115,18 @@ export interface TaskNotifySettings {
   compactionBurst: number
   /** Minutes a pending review/approval may sit unhandled before alerting (`0` disables). */
   pendingStaleMinutes: number
+  /** Enable Host-side escalation for unattended unread important alerts. */
+  escalationEnabled: boolean
+  /** Initial delay in minutes before the first escalation tier triggers (`1..60`). */
+  escalationDelayMinutes: number
+  /** Repeat interval in minutes after first escalation (`0` disables repeats; `1..120`). */
+  escalationRepeatMinutes: number
+  /** Maximum escalation attempts per unread alert (`1..3`). */
+  escalationMaxAttempts: number
+  /** Event scope eligible for unattended escalation. */
+  escalationScope: EscalationScope
+  /** Also send repeated local Host OS alerts during escalation when local native OS is enabled. */
+  escalationRepeatLocalOs: boolean
   /** Ordered conditional routing rules evaluated top-to-bottom. */
   rules: RoutingRule[]
 }
@@ -139,6 +161,12 @@ const DEFAULTS: TaskNotifySettings = {
   toolErrorStreak: DEFAULT_TOOL_ERROR_STREAK,
   compactionBurst: DEFAULT_COMPACTION_BURST,
   pendingStaleMinutes: DEFAULT_PENDING_STALE_MINUTES,
+  escalationEnabled: false,
+  escalationDelayMinutes: DEFAULT_ESCALATION_DELAY_MINUTES,
+  escalationRepeatMinutes: DEFAULT_ESCALATION_REPEAT_MINUTES,
+  escalationMaxAttempts: DEFAULT_ESCALATION_MAX_ATTEMPTS,
+  escalationScope: 'important',
+  escalationRepeatLocalOs: true,
   rules: [],
 }
 
@@ -273,6 +301,12 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     toolErrorStreak: clampToolErrorStreak(parsed.toolErrorStreak),
     compactionBurst: clampCompactionBurst(parsed.compactionBurst),
     pendingStaleMinutes: clampPendingStaleMinutes(parsed.pendingStaleMinutes),
+    escalationEnabled: bool(parsed.escalationEnabled, DEFAULTS.escalationEnabled),
+    escalationDelayMinutes: clampEscalationDelayMinutes(parsed.escalationDelayMinutes),
+    escalationRepeatMinutes: clampEscalationRepeatMinutes(parsed.escalationRepeatMinutes),
+    escalationMaxAttempts: clampEscalationMaxAttempts(parsed.escalationMaxAttempts),
+    escalationScope: normalizeEscalationScope(parsed.escalationScope),
+    escalationRepeatLocalOs: bool(parsed.escalationRepeatLocalOs, DEFAULTS.escalationRepeatLocalOs),
     rules: sanitizeRoutingRules(parsed.rules),
   }
 }

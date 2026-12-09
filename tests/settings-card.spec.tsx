@@ -60,6 +60,12 @@ const DEFAULTS: TaskNotifySettings = {
   toolErrorStreak: 4,
   compactionBurst: 3,
   pendingStaleMinutes: 5,
+  escalationEnabled: false,
+  escalationDelayMinutes: 5,
+  escalationRepeatMinutes: 15,
+  escalationMaxAttempts: 2,
+  escalationScope: 'important',
+  escalationRepeatLocalOs: true,
   rules: [],
 }
 
@@ -119,7 +125,7 @@ describe('TaskNotifySettingsCard', () => {
     const page = await renderCard()
     expect(page.textContent).toContain('任务完成提醒')
     expect(page.querySelector('[data-testid="tn-status-pill"]')?.textContent).toContain('监听中')
-    expect(page.querySelectorAll('input[type=checkbox]')).toHaveLength(11)
+    expect(page.querySelectorAll('input[type=checkbox]')).toHaveLength(12)
     expect(page.querySelectorAll('select')).toHaveLength(2)
     expect(page.querySelector('textarea')).not.toBeNull()
     expect(page.textContent).toContain('{title}（任务标题）')
@@ -462,5 +468,105 @@ describe('TaskNotifySettingsCard', () => {
 
     await click(container.querySelector<HTMLInputElement>('[data-setting="anomaly"]')!)
     expect(getSettings().anomaly).toBe(false)
+  })
+
+  it('configures multi-tier escalation policy and host-only webhook save, test, and clear', async () => {
+    let savedOnHost: Record<string, unknown> | null = null
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url === '/api/task-notify/webhook' && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            summary: { configured: false, maskedUrl: '', hasSecret: false, format: 'generic' },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === '/api/task-notify/webhook' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>
+        if (body.clearUrl) {
+          savedOnHost = null
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              summary: { configured: false, maskedUrl: '', hasSecret: false, format: 'generic' },
+            }),
+            { status: 200 },
+          )
+        }
+        savedOnHost = body
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            summary: {
+              configured: true,
+              maskedUrl: 'https://hooks.example.com/****hook',
+              hasSecret: Boolean(body.secret),
+              format: body.format ?? 'generic',
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === '/api/task-notify/webhook/test' && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            status: 200,
+            summary: {
+              configured: true,
+              maskedUrl: 'https://hooks.example.com/****hook',
+              hasSecret: true,
+              format: 'slack',
+              lastDeliveryAt: 123456,
+            },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('ok', { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await renderCard()
+    await click(container.querySelector<HTMLInputElement>('[data-setting="escalationEnabled"]')!)
+    expect(getSettings().escalationEnabled).toBe(true)
+
+    await change(container.querySelector<HTMLInputElement>('[data-setting="escalationDelayMinutes"]')!, '10')
+    await change(container.querySelector<HTMLInputElement>('[data-setting="escalationRepeatMinutes"]')!, '20')
+    await change(container.querySelector<HTMLInputElement>('[data-setting="escalationMaxAttempts"]')!, '3')
+    await change(container.querySelector<HTMLSelectElement>('[data-setting="escalationScope"]')!, 'all')
+    expect(getSettings()).toMatchObject({
+      escalationDelayMinutes: 10,
+      escalationRepeatMinutes: 20,
+      escalationMaxAttempts: 3,
+      escalationScope: 'all',
+    })
+
+    // Exported settings JSON must NEVER include webhook URL or secret.
+    await change(container.querySelector<HTMLSelectElement>('[data-webhook-field="format"]')!, 'slack')
+    await change(container.querySelector<HTMLInputElement>('[data-webhook-field="url"]')!, 'https://hooks.example.com/services/secret-hook')
+    await change(container.querySelector<HTMLInputElement>('[data-webhook-field="secret"]')!, 'my-hmac-secret')
+    expect(exportSettingsJson()).not.toContain('hooks.example.com')
+    expect(exportSettingsJson()).not.toContain('my-hmac-secret')
+
+    await click(container.querySelector('[data-action="webhook-save"]')!)
+    await act(async () => { await Promise.resolve() })
+    expect(savedOnHost).toMatchObject({
+      url: 'https://hooks.example.com/services/secret-hook',
+      secret: 'my-hmac-secret',
+      format: 'slack',
+    })
+    expect(container.querySelector('[data-testid="tn-webhook-status"]')?.textContent).toContain('****hook')
+    expect(container.querySelector('[data-testid="tn-webhook-feedback"]')?.textContent).toContain('已安全保存至宿主')
+
+    await click(container.querySelector('[data-action="webhook-test"]')!)
+    await act(async () => { await Promise.resolve() })
+    expect(container.querySelector('[data-testid="tn-webhook-feedback"]')?.textContent).toContain('成功送达')
+
+    await click(container.querySelector('[data-action="webhook-clear"]')!)
+    await act(async () => { await Promise.resolve() })
+    expect(container.querySelector('[data-testid="tn-webhook-status"]')?.textContent).toContain('未配置')
   })
 })

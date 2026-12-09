@@ -6,9 +6,10 @@
  */
 import { type OsChannelMode } from '../shared/bridge.ts';
 import { type RoutingRule, type RuleAction, type RuleEventKind } from '../shared/rules.ts';
+import { type EscalationScope } from '../shared/escalation.ts';
 /** Which sound a reminder plays. */
 export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom';
-export type { OsChannelMode, RoutingRule, RuleAction, RuleEventKind };
+export type { EscalationScope, OsChannelMode, RoutingRule, RuleAction, RuleEventKind };
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
 /** When reminders should fire relative to window focus and active session. */
@@ -77,6 +78,18 @@ export interface TaskNotifySettings {
     compactionBurst: number;
     /** Minutes a pending review/approval may sit unhandled before alerting (`0` disables). */
     pendingStaleMinutes: number;
+    /** Enable Host-side escalation for unattended unread important alerts. */
+    escalationEnabled: boolean;
+    /** Initial delay in minutes before the first escalation tier triggers (`1..60`). */
+    escalationDelayMinutes: number;
+    /** Repeat interval in minutes after first escalation (`0` disables repeats; `1..120`). */
+    escalationRepeatMinutes: number;
+    /** Maximum escalation attempts per unread alert (`1..3`). */
+    escalationMaxAttempts: number;
+    /** Event scope eligible for unattended escalation. */
+    escalationScope: EscalationScope;
+    /** Also send repeated local Host OS alerts during escalation when local native OS is enabled. */
+    escalationRepeatLocalOs: boolean;
     /** Ordered conditional routing rules evaluated top-to-bottom. */
     rules: RoutingRule[];
 }
