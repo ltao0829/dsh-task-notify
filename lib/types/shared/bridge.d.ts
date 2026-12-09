@@ -6,11 +6,13 @@
  * `lib/client.js` bundle it without introducing extra runtime externals.
  * @module @ltao0829/dsh-task-notify/shared/bridge
  */
+import { BRIDGE_INBOX_ACK_PATH, BRIDGE_INBOX_CLEAR_PATH, BRIDGE_INBOX_PATH } from './inbox.ts';
 import { type RoutingRule } from './rules.ts';
 /** Exact `/api/*` endpoints mounted by the host bridge on `connection.fetch`. */
 export declare const BRIDGE_STATUS_PATH = "/api/task-notify/status";
 export declare const BRIDGE_SETTINGS_PATH = "/api/task-notify/settings";
 export declare const BRIDGE_TEST_PATH = "/api/task-notify/test";
+export { BRIDGE_INBOX_PATH, BRIDGE_INBOX_ACK_PATH, BRIDGE_INBOX_CLEAR_PATH };
 /** Bridge wire protocol version returned by the status endpoint. */
 export declare const BRIDGE_PROTOCOL_VERSION = 1;
 /** Hard request-body size limit for bridge POST payloads (64 KiB). */
@@ -47,6 +49,7 @@ export interface HostBridgeSettings {
     templateBody: string;
     mutedSessions: string[];
     minDurationSeconds: number;
+    coalesceWindowSeconds: number;
     rules: RoutingRule[];
 }
 export declare const DEFAULT_HOST_SETTINGS: HostBridgeSettings;

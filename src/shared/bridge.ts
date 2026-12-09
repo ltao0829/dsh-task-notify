@@ -8,6 +8,12 @@
  */
 
 import {
+  BRIDGE_INBOX_ACK_PATH,
+  BRIDGE_INBOX_CLEAR_PATH,
+  BRIDGE_INBOX_PATH,
+  clampCoalesceWindowSeconds,
+} from './inbox.ts'
+import {
   clampMinDurationSeconds,
   sanitizeRoutingRules,
   type RoutingRule,
@@ -17,6 +23,7 @@ import {
 export const BRIDGE_STATUS_PATH = '/api/task-notify/status'
 export const BRIDGE_SETTINGS_PATH = '/api/task-notify/settings'
 export const BRIDGE_TEST_PATH = '/api/task-notify/test'
+export { BRIDGE_INBOX_PATH, BRIDGE_INBOX_ACK_PATH, BRIDGE_INBOX_CLEAR_PATH }
 
 /** Bridge wire protocol version returned by the status endpoint. */
 export const BRIDGE_PROTOCOL_VERSION = 1
@@ -61,6 +68,7 @@ export interface HostBridgeSettings {
   templateBody: string
   mutedSessions: string[]
   minDurationSeconds: number
+  coalesceWindowSeconds: number
   rules: RoutingRule[]
 }
 
@@ -80,6 +88,7 @@ export const DEFAULT_HOST_SETTINGS: HostBridgeSettings = {
   templateBody: '',
   mutedSessions: [],
   minDurationSeconds: 0,
+  coalesceWindowSeconds: 0,
   rules: [],
 }
 
@@ -157,6 +166,7 @@ export function sanitizeHostSettings(raw: unknown): HostBridgeSettings | undefin
     templateBody: text('templateBody'),
     mutedSessions,
     minDurationSeconds: clampMinDurationSeconds(src.minDurationSeconds),
+    coalesceWindowSeconds: clampCoalesceWindowSeconds(src.coalesceWindowSeconds),
     rules: sanitizeRoutingRules(src.rules),
   }
 }

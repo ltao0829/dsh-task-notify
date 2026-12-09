@@ -50,6 +50,7 @@ describe('task-notify settings store', () => {
       quietTo: '08:00',
       mutedSessions: [],
       minDurationSeconds: 0,
+      coalesceWindowSeconds: 0,
       rules: [],
     } satisfies TaskNotifySettings)
   })
@@ -80,26 +81,30 @@ describe('task-notify settings store', () => {
     expect(getSettings().osChannel).toBe('auto')
   })
 
-  it('persists, clamps, and exports/imports minDurationSeconds and routing rules', async () => {
+  it('persists, clamps, and exports/imports minDurationSeconds, coalesceWindowSeconds, and routing rules', async () => {
     const { exportSettingsJson, getSettings, importSettingsJson, resetSettings, setSettings } = await import('../src/client/settings.ts')
     setSettings({
       minDurationSeconds: 99999,
+      coalesceWindowSeconds: 99,
       rules: [
         { id: 'r1', name: 'Prod', enabled: true, kinds: ['failure'], cwdPattern: '*/prod/*', action: 'urgent' },
       ],
     })
     expect(getSettings().minDurationSeconds).toBe(3600)
+    expect(getSettings().coalesceWindowSeconds).toBe(30)
     expect(getSettings().rules).toHaveLength(1)
 
     const exported = exportSettingsJson()
     resetSettings()
     expect(getSettings().minDurationSeconds).toBe(0)
+    expect(getSettings().coalesceWindowSeconds).toBe(0)
     expect(getSettings().rules).toEqual([])
 
     const res = importSettingsJson(exported)
     expect(res.ok).toBe(true)
     if (res.ok) {
       expect(res.settings.minDurationSeconds).toBe(3600)
+      expect(res.settings.coalesceWindowSeconds).toBe(30)
       expect(res.settings.rules[0]).toMatchObject({ id: 'r1', cwdPattern: '*/prod/*', action: 'urgent' })
     }
   })

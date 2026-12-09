@@ -5,6 +5,9 @@
  */
 
 import {
+  BRIDGE_INBOX_ACK_PATH,
+  BRIDGE_INBOX_CLEAR_PATH,
+  BRIDGE_INBOX_PATH,
   BRIDGE_MAX_BODY_BYTES,
   BRIDGE_SETTINGS_PATH,
   BRIDGE_STATUS_PATH,
@@ -13,6 +16,7 @@ import {
   type HostBridgeStatus,
   type NativeNotifyBackend,
 } from '../shared/bridge.ts'
+import type { CatchUpDigest, InboxEntry } from '../shared/inbox.ts'
 
 export interface BridgeRouteSpec {
   path: string
@@ -27,6 +31,11 @@ export interface ConnectionFetchService {
   }
 }
 
+export interface InboxSnapshotPayload {
+  entries: InboxEntry[]
+  digest: CatchUpDigest
+}
+
 export interface HostBridgeHandlers {
   getStatus: () => HostBridgeStatus
   onSettings: (payload: Record<string, unknown>) => void
@@ -34,6 +43,9 @@ export interface HostBridgeHandlers {
     ok: boolean
     backend: NativeNotifyBackend
   }
+  getInbox: () => InboxSnapshotPayload
+  onInboxAck: (filter: { ids?: string[]; sessionId?: string }) => InboxSnapshotPayload
+  onInboxClear: () => InboxSnapshotPayload
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -119,6 +131,35 @@ export function registerHostBridge(
         }
         return jsonResponse({ ok: result.ok, backend: result.backend }, result.ok ? 200 : 500)
       },
+    }),
+    connection.fetch.register({
+      path: BRIDGE_INBOX_PATH,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async () => jsonResponse({ ok: true, ...handlers.getInbox() }),
+    }),
+    connection.fetch.register({
+      path: BRIDGE_INBOX_ACK_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request: Request): Promise<Response> => {
+        const parsed = await readJsonObject(request, true)
+        if (!parsed.ok) return parsed.response
+        const payload = parsed.value
+        const ids = Array.isArray(payload.ids)
+          ? payload.ids.filter((item): item is string => typeof item === 'string' && item !== '')
+          : undefined
+        const sessionId = typeof payload.sessionId === 'string' && payload.sessionId !== ''
+          ? payload.sessionId
+          : undefined
+        return jsonResponse({ ok: true, ...handlers.onInboxAck({ ids, sessionId }) })
+      },
+    }),
+    connection.fetch.register({
+      path: BRIDGE_INBOX_CLEAR_PATH,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => jsonResponse({ ok: true, ...handlers.onInboxClear() }),
     }),
   ]
 

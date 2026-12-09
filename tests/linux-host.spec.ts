@@ -258,6 +258,9 @@ describe('Linux host notification backend', () => {
     }) as (() => Promise<void>) | undefined
 
     expect([...routes.keys()].sort()).toEqual([
+      '/api/task-notify/inbox',
+      '/api/task-notify/inbox/ack',
+      '/api/task-notify/inbox/clear',
       '/api/task-notify/settings',
       '/api/task-notify/status',
       '/api/task-notify/test',
@@ -552,5 +555,78 @@ describe('Linux host notification backend', () => {
     vi.advanceTimersByTime(45_000)
     host.emit('agent/status', { agent: { session: devSession }, status: 'idle' })
     expect(spawnCalls).toHaveLength(2)
+  })
+
+  it('batches dense bursts when coalesceWindowSeconds > 0, records inbox during quiet hours, and serves inbox ack/clear routes', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 9, 2, 12, 0, 0))
+    const host = await setupHost()
+
+    // Enable 5-second burst coalescing.
+    await postSettings(host.route!, {
+      lang: 'zh',
+      settings: {
+        coalesceWindowSeconds: 5,
+        quietEnabled: false,
+      },
+    })
+
+    const s1 = { id: 'b-1', header: { cwd: '/tmp/a' } }
+    const s2 = { id: 'b-2', header: { cwd: '/tmp/b' } }
+    host.titles.set(s1, { title: 'Task One' })
+    host.titles.set(s2, { title: 'Task Two' })
+
+    host.emit('agent/status', { agent: { session: s1 }, status: 'running' })
+    host.emit('agent/status', { agent: { session: s1 }, status: 'idle' })
+    host.emit('agent/status', { agent: { session: s2 }, status: 'running' })
+    host.emit('agent/status', { agent: { session: s2 }, status: 'idle' })
+
+    // Still inside 5s coalescing window -> no spawn yet.
+    expect(spawnCalls).toHaveLength(0)
+
+    // Advance 5s -> collapsed into ONE summarized native notification.
+    vi.advanceTimersByTime(5_000)
+    expect(spawnCalls).toHaveLength(1)
+    expect(spawnCalls[0].args.slice(-2)).toEqual([
+      '收到 2 条任务提醒（2 完成）',
+      'Task One · Task Two',
+    ])
+
+    // Verify GET /api/task-notify/inbox contains both recorded entries + digest.
+    const inboxRoute = host.routes.get('/api/task-notify/inbox')!
+    const ackRoute = host.routes.get('/api/task-notify/inbox/ack')!
+    const clearRoute = host.routes.get('/api/task-notify/inbox/clear')!
+
+    const inboxData = await (await inboxRoute.fetch(new Request('http://localhost/api/task-notify/inbox'))).json() as {
+      ok: boolean
+      entries: Array<{ id: string; sessionId: string; status: string }>
+      digest: { totalUnread: number; sessionsAffected: number }
+    }
+    expect(inboxData.ok).toBe(true)
+    expect(inboxData.entries).toHaveLength(2)
+    expect(inboxData.digest.totalUnread).toBe(2)
+
+    // Quiet hours suppress OS spawn while still capturing into inbox.
+    await postSettings(host.route!, {
+      lang: 'zh',
+      settings: { quietEnabled: true, quietFrom: '00:00', quietTo: '23:59', coalesceWindowSeconds: 5 },
+    })
+    host.emit('agent/status', { agent: { session: s1 }, status: 'running' })
+    host.emit('agent/status', { agent: { session: s1 }, status: 'idle' })
+    vi.advanceTimersByTime(5_000)
+    expect(spawnCalls).toHaveLength(1)
+
+    // Ack by sessionId reduces unread count; clear empties inbox.
+    const ackRes = await (await ackRoute.fetch(new Request('http://localhost/api/task-notify/inbox/ack', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'b-1' }),
+    }))).json() as { digest: { totalUnread: number } }
+    expect(ackRes.digest.totalUnread).toBe(1)
+
+    const clearRes = await (await clearRoute.fetch(new Request('http://localhost/api/task-notify/inbox/clear', {
+      method: 'POST',
+    }))).json() as { entries: unknown[] }
+    expect(clearRes.entries).toHaveLength(0)
   })
 })

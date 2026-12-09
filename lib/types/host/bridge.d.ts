@@ -4,6 +4,7 @@
  * @module @ltao0829/dsh-task-notify/host/bridge
  */
 import { type HostBridgeLang, type HostBridgeStatus, type NativeNotifyBackend } from '../shared/bridge.ts';
+import type { CatchUpDigest, InboxEntry } from '../shared/inbox.ts';
 export interface BridgeRouteSpec {
     path: string;
     methods: readonly ('GET' | 'HEAD' | 'POST')[];
@@ -14,6 +15,10 @@ export interface ConnectionFetchService {
     fetch: {
         register(route: BridgeRouteSpec): () => Promise<void>;
     };
+}
+export interface InboxSnapshotPayload {
+    entries: InboxEntry[];
+    digest: CatchUpDigest;
 }
 export interface HostBridgeHandlers {
     getStatus: () => HostBridgeStatus;
@@ -26,6 +31,12 @@ export interface HostBridgeHandlers {
         ok: boolean;
         backend: NativeNotifyBackend;
     };
+    getInbox: () => InboxSnapshotPayload;
+    onInboxAck: (filter: {
+        ids?: string[];
+        sessionId?: string;
+    }) => InboxSnapshotPayload;
+    onInboxClear: () => InboxSnapshotPayload;
 }
 /**
  * Register `/api/task-notify/status`, `/api/task-notify/settings`, and

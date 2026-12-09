@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { zh, type SettingsCardKey } from '../src/client/locales.ts'
 import { clearToasts } from '../src/client/notify.ts'
 import { probeHostBridge, resetHostBridgeStatusForTest } from '../src/client/host-bridge.ts'
+import { recordInboxEntry, resetInboxForTest } from '../src/client/inbox.ts'
 import { exportSettingsJson, getSettings, resetSettings, setSetting, type TaskNotifySettings } from '../src/client/settings.ts'
 import { TaskNotifySettingsCard, type TaskNotifySettingsCardProps } from '../src/client/TaskNotifySettingsCard.tsx'
 
@@ -53,6 +54,7 @@ const DEFAULTS: TaskNotifySettings = {
   quietTo: '08:00',
   mutedSessions: [],
   minDurationSeconds: 0,
+  coalesceWindowSeconds: 0,
   rules: [],
 }
 
@@ -91,6 +93,7 @@ beforeEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   resetHostBridgeStatusForTest()
+  resetInboxForTest()
   globalThis.localStorage = memoryStorage()
   for (const key of Object.keys(DEFAULTS) as (keyof TaskNotifySettings)[]) {
     setSetting(key, DEFAULTS[key])
@@ -397,5 +400,45 @@ describe('TaskNotifySettingsCard', () => {
     expect(getSettings().rules[0]!.id).toBe(customId)
     await click(container.querySelector(`[data-rule-delete="${customId}"]`)!)
     expect(getSettings().rules).toHaveLength(1)
+  })
+
+  it('renders notification inbox digest, filters entries, marks read, clears, and sets coalesceWindowSeconds', async () => {
+    const e1 = recordInboxEntry({
+      kind: 'failure',
+      sessionId: 's-1',
+      title: 'Deploy failed',
+      body: 'Port conflict',
+      cwd: '/repo/api',
+      priority: 'high',
+      createdAt: 1000,
+    })
+    recordInboxEntry({
+      kind: 'turn',
+      sessionId: 's-2',
+      title: 'Turn finished',
+      body: 'Refactor done',
+      priority: 'normal',
+      createdAt: 2000,
+    })
+
+    await renderCard()
+    expect(container.querySelector('[data-testid="tn-inbox-digest"]')?.textContent).toContain('2 未读')
+    expect(container.querySelectorAll('[data-inbox-item]')).toHaveLength(2)
+
+    await click(container.querySelector('[data-inbox-filter="failure"]')!)
+    expect(container.querySelectorAll('[data-inbox-item]')).toHaveLength(1)
+    await click(container.querySelector('[data-inbox-filter="all"]')!)
+
+    await click(container.querySelector(`[data-inbox-read="${e1.id}"]`)!)
+    expect(container.querySelector('[data-testid="tn-inbox-digest"]')?.textContent).toContain('1 未读')
+
+    await click(container.querySelector('[data-action="inbox-mark-all"]')!)
+    expect(container.querySelector('[data-testid="tn-inbox-digest"]')?.textContent).toContain('全部通知均已处理')
+
+    await click(container.querySelector('[data-action="inbox-clear"]')!)
+    expect(container.querySelector('[data-testid="tn-inbox-list"]')).toBeNull()
+
+    await change(container.querySelector<HTMLInputElement>('[data-setting="coalesceWindowSeconds"]')!, '12')
+    expect(getSettings().coalesceWindowSeconds).toBe(12)
   })
 })

@@ -16,6 +16,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { registerHostBridge, type ConnectionFetchService } from './host/bridge.ts'
+import { createHostInboxStore } from './host/inbox-store.ts'
 import {
   isSupportedNativePlatform,
   nativeBackendForPlatform,
@@ -30,6 +31,11 @@ import {
   type HostBridgeLang,
   type HostBridgeSettings,
 } from './shared/bridge.ts'
+import {
+  createBurstCoalescer,
+  summarizeBurstBatch,
+  type BurstSummaryItem,
+} from './shared/inbox.ts'
 import { evaluateRules, formatDuration, pathBasename } from './shared/rules.ts'
 
 /** Stable cordis plugin name (matches the cordis.patch.yml insert id). */
@@ -137,6 +143,18 @@ export function apply(ctx: Context): void {
   let lang: HostBridgeLang = 'en'
   /** Session ids with a live agent turn and start timestamps (no baseline = no completion event). */
   const runningSince = new Map<string, number>()
+  const inboxStore = createHostInboxStore()
+  const coalescer = createBurstCoalescer<BurstSummaryItem>({
+    getWindowMs: () => settings.coalesceWindowSeconds * 1000,
+    isUrgent: (item) => item.priority === 'high' || item.priority === 'critical',
+    onFlush: (batch) => {
+      const summary = summarizeBurstBatch(batch, lang)
+      sendNativeNotification(summary.title, summary.body, process.platform)
+    },
+  })
+  if (typeof hostCtx.effect === 'function') {
+    hostCtx.effect(() => () => { coalescer.dispose() }, 'task-notify: burst coalescer')
+  }
 
   const sessionTitleOf = (session: NativeSession | undefined): string => {
     const titles = hostCtx.get('sessionTitle')
@@ -193,17 +211,9 @@ export function apply(ctx: Context): void {
       (_match, part: 'title' | 'session' | 'kind' | 'cwd' | 'duration') => templateValue(part, event),
     )
 
-  /** Fire one native notification when host OS delivery and routing rules allow; failures degrade silently. */
+  /** Record to the persistent inbox and enqueue OS notification delivery when active. */
   const fire = (event: NativeEvent): void => {
-    const hostNativeAvailable = isSupportedNativePlatform(process.platform)
-    if (!shouldHostSendNativeNotification({
-      enabled: settings.enabled,
-      browser: settings.browser,
-      osChannel: settings.osChannel,
-      hostNativeAvailable,
-    })) {
-      return
-    }
+    if (!settings.enabled) return
     if (event.kind === 'turn' && !settings.turn) return
     if (event.kind === 'failure' && !settings.failure) return
     if (event.kind === 'job') {
@@ -229,14 +239,44 @@ export function apply(ctx: Context): void {
         rules: settings.rules,
       },
     )
-    if (!decision.allow || !decision.os) return
-    if (isQuietWindow(settings) && !decision.bypassQuiet) return
+    if (!decision.allow) return
 
     const titleTemplate = settings.templateTitle.trim()
     const bodyTemplate = settings.templateBody.trim()
     const title = titleTemplate === '' ? titleOf(event) : renderTemplate(settings.templateTitle, event)
     const body = bodyTemplate === '' ? bodyOf(event) : renderTemplate(settings.templateBody, event)
-    sendNativeNotification(title, body, process.platform)
+
+    inboxStore.add({
+      kind: event.kind,
+      sessionId: event.sessionId,
+      title,
+      body,
+      cwd: event.cwd,
+      durationMs: event.durationMs,
+      priority: decision.priority,
+      matchedRuleId: decision.matchedRuleId,
+      count: 1,
+    })
+
+    const hostNativeAvailable = isSupportedNativePlatform(process.platform)
+    if (!shouldHostSendNativeNotification({
+      enabled: settings.enabled,
+      browser: settings.browser,
+      osChannel: settings.osChannel,
+      hostNativeAvailable,
+    })) {
+      return
+    }
+    if (!decision.os) return
+    if (isQuietWindow(settings) && !decision.bypassQuiet) return
+
+    coalescer.push({
+      kind: event.kind,
+      sessionId: event.sessionId,
+      title,
+      body,
+      priority: decision.priority,
+    })
   }
 
   hostCtx.on('agent/status', ({ agent, status }) => {
@@ -317,6 +357,15 @@ export function apply(ctx: Context): void {
         const resolvedTitle = title !== undefined && title.trim() !== '' ? title : t('testTitle', effectiveLang)
         const resolvedBody = body !== undefined && body.trim() !== '' ? body : t('testBody', effectiveLang)
         return sendNativeNotification(resolvedTitle, resolvedBody, process.platform)
+      },
+      getInbox: () => ({ entries: inboxStore.list(), digest: inboxStore.digest() }),
+      onInboxAck: (filter) => {
+        const entries = inboxStore.ack(filter)
+        return { entries, digest: inboxStore.digest() }
+      },
+      onInboxClear: () => {
+        const entries = inboxStore.clear()
+        return { entries, digest: inboxStore.digest() }
       },
     })
   }

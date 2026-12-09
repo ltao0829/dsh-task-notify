@@ -10,6 +10,7 @@ import {
   OS_CHANNEL_MODES,
   type OsChannelMode,
 } from '../shared/bridge.ts'
+import { clampCoalesceWindowSeconds } from '../shared/inbox.ts'
 import {
   clampMinDurationSeconds,
   sanitizeRoutingRules,
@@ -82,6 +83,8 @@ export interface TaskNotifySettings {
   mutedSessions: string[]
   /** Global minimum elapsed turn seconds before triggering a reminder (0 disables). */
   minDurationSeconds: number
+  /** Burst coalescing window in seconds (`0` delivers immediately; `1..30` batches dense bursts). */
+  coalesceWindowSeconds: number
   /** Ordered conditional routing rules evaluated top-to-bottom. */
   rules: RoutingRule[]
 }
@@ -110,6 +113,7 @@ const DEFAULTS: TaskNotifySettings = {
   quietTo: '08:00',
   mutedSessions: [],
   minDurationSeconds: 0,
+  coalesceWindowSeconds: 0,
   rules: [],
 }
 
@@ -238,6 +242,7 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     quietTo: str(parsed.quietTo, DEFAULTS.quietTo),
     mutedSessions: normalizeMutedSessions(parsed.mutedSessions),
     minDurationSeconds: clampMinDurationSeconds(parsed.minDurationSeconds),
+    coalesceWindowSeconds: clampCoalesceWindowSeconds(parsed.coalesceWindowSeconds),
     rules: sanitizeRoutingRules(parsed.rules),
   }
 }

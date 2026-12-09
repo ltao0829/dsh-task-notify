@@ -535,6 +535,59 @@
   color: var(--dsw-alias-label-primary, #e6edf3);
 }
 
+.inboxSummary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inboxList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.inboxItem {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, #30363d);
+  background: var(--dsw-alias-bg-overlay, #0d1117);
+  border-left: 3px solid var(--dsw-alias-border-l2, #30363d);
+}
+
+.inboxItemUnread {
+  background: rgba(59, 130, 246, 0.08);
+  border-left-color: #3b82f6;
+}
+
+.inboxItem[data-severity="failure"] {
+  border-left-color: #ef4444;
+}
+
+.inboxItem[data-severity="review"] {
+  border-left-color: #f59e0b;
+}
+
+.inboxItem[data-severity="turn"] {
+  border-left-color: #10b981;
+}
+
+.inboxMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #8b949e);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .card,
   .switch,

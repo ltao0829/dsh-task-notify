@@ -65,6 +65,8 @@ export interface TaskNotifySettings {
     mutedSessions: string[];
     /** Global minimum elapsed turn seconds before triggering a reminder (0 disables). */
     minDurationSeconds: number;
+    /** Burst coalescing window in seconds (`0` delivers immediately; `1..30` batches dense bursts). */
+    coalesceWindowSeconds: number;
     /** Ordered conditional routing rules evaluated top-to-bottom. */
     rules: RoutingRule[];
 }

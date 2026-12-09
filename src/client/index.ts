@@ -31,9 +31,16 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { diffCompletions, toSnapshotView, type CompletionEvent, type SnapshotView } from '../detect.ts'
+import {
+  buildCatchUpDigest,
+  createBurstCoalescer,
+  summarizeBurstBatch,
+  type BurstSummaryItem,
+} from '../shared/inbox.ts'
 import { evaluateRules, type RuleDecision } from '../shared/rules.ts'
 import { getHostBridgeStatus, probeHostBridge, pushSettingsToHost } from './host-bridge.ts'
-import { ensureAudioUnlock, notifyEvent, type NotifyOptions } from './notify.ts'
+import { getInboxEntries, markInboxRead, recordInboxEntry, syncInboxFromHost } from './inbox.ts'
+import { ensureAudioUnlock, notifyEvent, resolveNotification, type NotifyOptions } from './notify.ts'
 import { NS, en, zh } from './locales.ts'
 import { getSettings, isQuietTime, subscribeSettings, type TaskNotifySettings } from './settings.ts'
 import { TaskNotifySettingsCard } from './TaskNotifySettingsCard.tsx'
@@ -127,6 +134,14 @@ export function apply(ctx: Context): void {
   const initialLang = localeSnapshot?.active === 'zh' ? 'zh' : 'en'
   pushSettingsToHost(getSettings(), initialLang)
   void probeHostBridge()
+  void syncInboxFromHost()
+
+  const activeLocaleLang = (): 'zh' | 'en' => {
+    const active = (
+      ctx.locale as { getSnapshot?: () => { active?: string } } | undefined
+    )?.getSnapshot?.()?.active
+    return active === 'en' ? 'en' : 'zh'
+  }
 
   ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({
     name: 'settings.plugins.tab',
@@ -166,6 +181,93 @@ export function apply(ctx: Context): void {
   let latestSnapshot: SnapshotView | null = null
   let titleSyncing = false
   let appliedTitleBadge = false
+  let awaySince: number | null = isWindowFocused() ? null : Date.now()
+
+  interface QueuedDelivery extends BurstSummaryItem {
+    event: CompletionEvent
+    options: NotifyOptions
+    urgent: boolean
+  }
+
+  const deliveryCoalescer = createBurstCoalescer<QueuedDelivery>({
+    getWindowMs: () => getSettings().coalesceWindowSeconds * 1000,
+    isUrgent: (item) => item.urgent,
+    onFlush: (batch) => {
+      if (batch.length === 1) {
+        const single = batch[0]!
+        notifyEvent(single.event, single.options, t)
+        return
+      }
+      const summary = summarizeBurstBatch(batch, activeLocaleLang())
+      const representative = batch.find((item) => item.kind === 'failure')
+        ?? batch.find((item) => item.kind === 'review')
+        ?? batch[0]!
+      const sound = batch.find((item) => item.options.sound !== 'off')?.options.sound ?? 'off'
+      const firstOpts = representative.options
+      notifyEvent(
+        representative.event,
+        {
+          ...firstOpts,
+          toast: batch.some((item) => item.options.toast !== false),
+          browser: batch.some((item) => item.options.browser),
+          sound,
+          templateTitle: summary.title,
+          templateBody: summary.body,
+        },
+        t,
+      )
+    },
+  })
+
+  const dispatchEvent = (
+    event: CompletionEvent,
+    cfg: TaskNotifySettings,
+    decision: RuleDecision,
+    isMain: boolean,
+  ): void => {
+    const focused = isWindowFocused()
+    const opts = optionsFor(cfg, decision)
+    const resolved = resolveNotification(event, opts, t)
+
+    recordInboxEntry({
+      kind: event.kind,
+      sessionId: event.sessionId,
+      title: resolved.title,
+      body: resolved.body,
+      cwd: event.cwd,
+      durationMs: event.kind === 'turn' ? event.durationMs : undefined,
+      priority: decision.priority,
+      matchedRuleId: decision.matchedRuleId,
+      status: focused && isMain ? 'read' : 'unread',
+    })
+
+    if (!decision.bypassFocus && suppressedByFocus(cfg, isMain)) return
+    deliveryCoalescer.push({
+      event,
+      options: opts,
+      kind: event.kind,
+      sessionId: event.sessionId,
+      title: resolved.title,
+      body: resolved.body,
+      priority: decision.priority,
+      urgent: decision.priority === 'high' || decision.priority === 'critical',
+    })
+  }
+
+  const ackFocusedMainSessions = (): void => {
+    const list = sessions.list.getSnapshot()
+    const mainIds = new Set<string>()
+    for (const [id, row] of Object.entries(list.byId)) {
+      if ((row.retainedBy?.mainView ?? 0) > 0) mainIds.add(id)
+    }
+    if (mainIds.size === 0) return
+    const unread = getInboxEntries()
+    for (const id of mainIds) {
+      if (unread.some((entry) => entry.status === 'unread' && entry.sessionId === id)) {
+        markInboxRead({ sessionId: id })
+      }
+    }
+  }
 
   const syncTitleBadge = (): void => {
     if (typeof document === 'undefined') return
@@ -279,8 +381,7 @@ export function apply(ctx: Context): void {
           unfocusedFinishedIds.add(id)
           syncTitleBadge()
         }
-        if (!decision.bypassFocus && suppressedByFocus(cfg, isMain)) return
-        notifyEvent(failureEvent, optionsFor(cfg, decision), t)
+        dispatchEvent(failureEvent, cfg, decision, isMain)
       }
       errorUnsubs.set(id, face.subscribe(onSnapshot))
       onSnapshot()
@@ -393,8 +494,7 @@ export function apply(ctx: Context): void {
         unfocusedFinishedIds.add(event.sessionId)
       }
 
-      if (!decision.bypassFocus && suppressedByFocus(cfg, isMain)) continue
-      notifyEvent(event, optionsFor(cfg, decision), t)
+      dispatchEvent(event, cfg, decision, isMain)
     }
 
     syncTitleBadge()
@@ -435,7 +535,60 @@ export function apply(ctx: Context): void {
       }),
     ]
 
-    const onWindowFocusChange = (): void => { syncTitleBadge() }
+    const onWindowFocusChange = (): void => {
+      syncTitleBadge()
+      const focused = isWindowFocused()
+      if (!focused) {
+        if (awaySince === null) awaySince = Date.now()
+        return
+      }
+      ackFocusedMainSessions()
+      if (awaySince === null) return
+      const leftAt = awaySince
+      awaySince = null
+      const cfg = getSettings()
+      if (!cfg.enabled) return
+      const awayEntries = getInboxEntries().filter(
+        (entry) => entry.status === 'unread' && entry.createdAt >= leftAt,
+      )
+      if (awayEntries.length < 2) return
+      const digest = buildCatchUpDigest(awayEntries, 3)
+      const lang = activeLocaleLang()
+      const parts: string[] = []
+      if (digest.counts.failure > 0) parts.push(lang === 'zh' ? `${digest.counts.failure} 失败` : `${digest.counts.failure} failed`)
+      if (digest.counts.review > 0) parts.push(lang === 'zh' ? `${digest.counts.review} 审核` : `${digest.counts.review} review`)
+      if (digest.counts.job > 0) parts.push(lang === 'zh' ? `${digest.counts.job} 后台` : `${digest.counts.job} job`)
+      if (digest.counts.turn > 0) parts.push(lang === 'zh' ? `${digest.counts.turn} 完成` : `${digest.counts.turn} turn`)
+      const highlightsText = digest.highlights
+        .map((item) => item.body || item.title)
+        .filter((item) => item !== '')
+        .slice(0, 3)
+        .join(' · ')
+      const countPrefix = lang === 'zh'
+        ? `${digest.totalUnread} 条未读`
+        : `${digest.totalUnread} unread`
+      const summaryLine = parts.length > 0
+        ? `${countPrefix}（${parts.join(lang === 'zh' ? '、' : ', ')}）`
+        : countPrefix
+      const bodyText = highlightsText !== '' ? `${summaryLine} — ${highlightsText}` : summaryLine
+      const digestTitle = t('settings.digestAwayTitle')
+      const digestSessionId = digest.highlights[0]?.sessionId ?? 'digest'
+      const digestEvent: CompletionEvent = digest.counts.failure > 0
+        ? { kind: 'failure', sessionId: digestSessionId, title: digestTitle, message: bodyText }
+        : { kind: 'turn', sessionId: digestSessionId, title: digestTitle }
+      notifyEvent(
+        digestEvent,
+        {
+          ...optionsFor(cfg),
+          toast: true,
+          browser: false,
+          sound: 'off',
+          templateTitle: digestTitle,
+          templateBody: bodyText,
+        },
+        t,
+      )
+    }
     const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
     const hasDoc = typeof document !== 'undefined' && typeof document.addEventListener === 'function'
     if (hasWindow) {
@@ -488,6 +641,7 @@ export function apply(ctx: Context): void {
       unfocusedFinishedIds.clear()
       recentFailureAt.clear()
       runningSince.clear()
+      deliveryCoalescer.dispose()
     }
   }, 'task-notify: watcher')
 }

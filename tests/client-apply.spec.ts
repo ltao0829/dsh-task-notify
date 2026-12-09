@@ -3,9 +3,11 @@
  * Client-half integration tests: drives `apply(ctx)` against a fake Cordis
  * client context built from the three real source shapes.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.ts'
 import { getHostBridgeStatus, resetHostBridgeStatusForTest } from '../src/client/host-bridge.ts'
+import { getInboxEntries, resetInboxForTest } from '../src/client/inbox.ts'
+import { clearToasts } from '../src/client/notify.ts'
 import { resetSettings, setSetting } from '../src/client/settings.ts'
 
 /** Minimal observable source with a test-only `set`. */
@@ -125,7 +127,9 @@ function createHarness(initialPhase: 'pending' | 'ready' = 'ready') {
 
   const start = (): Array<() => void> => effectCallbacks.map((callback) => {
     const disposer = callback()
-    return typeof disposer === 'function' ? disposer as () => void : () => {}
+    const fn = typeof disposer === 'function' ? disposer as () => void : () => {}
+    activeDisposers.push(fn)
+    return fn
   })
 
   return {
@@ -152,9 +156,21 @@ function toastText(): string {
   return document.querySelector('[data-task-notify-toasts]')?.textContent ?? ''
 }
 
+const activeDisposers: Array<() => void> = []
+
 function clearToastsDom(): void {
+  clearToasts()
   document.querySelectorAll('[data-task-notify-toasts]').forEach((node) => node.remove())
 }
+
+afterEach(() => {
+  while (activeDisposers.length > 0) {
+    activeDisposers.pop()?.()
+  }
+  clearToastsDom()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
 beforeEach(() => {
   vi.restoreAllMocks()
@@ -162,6 +178,7 @@ beforeEach(() => {
   clearToastsDom()
   localStorage.clear()
   resetHostBridgeStatusForTest()
+  resetInboxForTest()
   resetSettings()
   document.title = 'DeepSeek Harness'
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
@@ -500,5 +517,48 @@ describe('apply(ctx)', () => {
 
     vi.useRealTimers()
     vi.unstubAllGlobals()
+  })
+
+  it('batches dense completions when coalesceWindowSeconds > 0, auto-acks mainView, and shows away catch-up digest', () => {
+    vi.useFakeTimers()
+    setSetting('coalesceWindowSeconds', 4)
+
+    const harness = createHarness()
+    apply(harness.ctx as never)
+    harness.start()
+
+    // Window blurs (user steps away).
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+    window.dispatchEvent(new Event('blur'))
+
+    harness.list.set(listState({
+      a: { running: true, displayTitle: 'Worker A', mainView: 1 },
+      b: { running: true, displayTitle: 'Worker B' },
+      c: { running: true, displayTitle: 'Worker C' },
+    }))
+
+    // Rapid background completions inside 4s window get coalesced into one toast.
+    vi.advanceTimersByTime(1000)
+    harness.list.set(listState({
+      a: { running: true, displayTitle: 'Worker A', mainView: 1 },
+      b: { running: false, displayTitle: 'Worker B' },
+      c: { running: false, displayTitle: 'Worker C' },
+    }))
+    expect(toastText()).toBe('')
+    expect(getInboxEntries()).toHaveLength(2)
+
+    vi.advanceTimersByTime(4000)
+    expect(document.querySelectorAll('[data-task-notify-toasts] [role="status"]')).toHaveLength(1)
+    expect(toastText()).toContain('收到 2 条任务提醒')
+
+    // User returns to focused window while `a` (mainView) still has an unread entry -> auto-acks `a`,
+    // and fires away catch-up digest toast summarizing remaining unread entries `b` and `c`.
+    clearToastsDom()
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+    window.dispatchEvent(new Event('focus'))
+    expect(toastText()).toContain('task-notify:settings.digestAwayTitle')
+    expect(toastText()).toContain('2 条未读')
+
+    vi.useRealTimers()
   })
 })

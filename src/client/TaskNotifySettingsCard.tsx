@@ -16,13 +16,20 @@ import {
 } from './host-bridge.ts'
 import type { SettingsCardKey, TaskNotifyTranslate } from './locales.ts'
 import {
+  buildCatchUpDigest,
+  clampCoalesceWindowSeconds,
+  MAX_COALESCE_WINDOW_SECONDS,
+} from '../shared/inbox.ts'
+import {
   clampMinDurationSeconds,
   createPresetRule,
   MAX_MIN_DURATION_SECONDS,
   MAX_ROUTING_RULES,
   MAX_RULE_DURATION_SECONDS,
+  pathBasename,
   type RulePresetId,
 } from '../shared/rules.ts'
+import { clearInbox, getInboxEntries, markInboxRead, subscribeInbox } from './inbox.ts'
 import {
   exportSettingsJson,
   getSettings,
@@ -116,6 +123,16 @@ const OS_CHANNEL_OPTIONS: ReadonlyArray<{ value: OsChannelMode; label: SettingsC
 ]
 
 const PLACEHOLDERS = ['{title}', '{session}', '{kind}', '{cwd}', '{duration}'] as const
+const MAX_VISIBLE_INBOX = 12
+
+type InboxFilter = 'all' | 'unread' | 'failure' | 'review'
+
+const INBOX_FILTERS: ReadonlyArray<{ value: InboxFilter; label: SettingsCardKey }> = [
+  { value: 'all', label: 'settings.inboxFilterAll' },
+  { value: 'unread', label: 'settings.inboxFilterUnread' },
+  { value: 'failure', label: 'settings.inboxFilterFailure' },
+  { value: 'review', label: 'settings.inboxFilterReview' },
+]
 
 const RULE_KIND_OPTIONS: ReadonlyArray<{ value: RuleEventKind; label: SettingsCardKey }> = [
   { value: 'turn', label: 'settings.ruleKindTurn' },
@@ -231,6 +248,7 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
   const t = props.t as TaskNotifyTranslate
   const settings = useSyncExternalStore(subscribeSettings, getSettings)
   const hostStatus = useSyncExternalStore(subscribeHostBridgeStatus, getHostBridgeStatus)
+  const inboxEntries = useSyncExternalStore(subscribeInbox, getInboxEntries)
   // DSH runtime supplies `useSessions` consistently; unit tests without the
   // full DSH provider omit it. The presence check stays invariant per mount.
   const recentSessions: RecentSessionItem[] = typeof props.useSessions === 'function'
@@ -240,8 +258,18 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
   const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(readPermission)
   const [mutedDraft, setMutedDraft] = useState(() => getSettings().mutedSessions.join('\n'))
   const [activeTemplateTarget, setActiveTemplateTarget] = useState<'title' | 'body'>('body')
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>('all')
   const [configFeedback, setConfigFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
   const importInputRef = useRef<HTMLInputElement | null>(null)
+  const digest = buildCatchUpDigest(inboxEntries)
+  const visibleInbox = inboxEntries
+    .filter((entry) => {
+      if (inboxFilter === 'unread') return entry.status === 'unread'
+      if (inboxFilter === 'failure') return entry.kind === 'failure'
+      if (inboxFilter === 'review') return entry.kind === 'review'
+      return true
+    })
+    .slice(0, MAX_VISIBLE_INBOX)
 
   useEffect(() => {
     // Keep textarea draft aligned when `mutedSessions` changes externally
@@ -499,6 +527,123 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
         </div>
       </div>
 
+      <Card
+        title={t('settings.group.inbox')}
+        right={inboxEntries.length > 0 ? (
+          <div className={styles.controlsInline}>
+            {digest.totalUnread > 0 ? (
+              <button
+                type="button"
+                className={styles.btn}
+                data-action="inbox-mark-all"
+                onClick={() => markInboxRead()}
+              >
+                {t('settings.inboxMarkAllRead')}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={styles.btn}
+              data-action="inbox-clear"
+              onClick={() => clearInbox()}
+            >
+              {t('settings.inboxClear')}
+            </button>
+          </div>
+        ) : undefined}
+      >
+        <div className={styles.fieldBlock}>
+          <div className={styles.inboxSummary} data-testid="tn-inbox-digest">
+            {digest.totalUnread > 0 ? (
+              <>
+                <span className={styles.pill} data-tone="warn">
+                  <span className={styles.pillDot} />
+                  {`${digest.totalUnread} ${t('settings.inboxUnread')}`}
+                </span>
+                <span className={styles.pill}>
+                  {`${digest.sessionsAffected} ${t('settings.inboxSessions')}`}
+                </span>
+                {digest.counts.failure > 0 ? (
+                  <span className={styles.pill} data-tone="error">
+                    {`${digest.counts.failure} ${t('settings.inboxFilterFailure')}`}
+                  </span>
+                ) : null}
+                {digest.counts.review > 0 ? (
+                  <span className={styles.pill} data-tone="warn">
+                    {`${digest.counts.review} ${t('settings.inboxFilterReview')}`}
+                  </span>
+                ) : null}
+                {digest.urgentCount > 0 ? (
+                  <span className={styles.pill} data-tone="error">
+                    {`${digest.urgentCount} ${t('settings.inboxUrgent')}`}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <span className={styles.hint}>
+                {inboxEntries.length === 0 ? t('settings.inboxEmpty') : t('settings.inboxAllRead')}
+              </span>
+            )}
+          </div>
+
+          {inboxEntries.length > 0 ? (
+            <>
+              <div className={styles.chips}>
+                {INBOX_FILTERS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={`${styles.chipBtn} ${styles.ruleKindChip}`}
+                    data-inbox-filter={opt.value}
+                    aria-pressed={inboxFilter === opt.value}
+                    onClick={() => setInboxFilter(opt.value)}
+                  >
+                    {t(opt.label)}
+                  </button>
+                ))}
+              </div>
+              <div className={styles.inboxList} data-testid="tn-inbox-list">
+                {visibleInbox.map((entry) => {
+                  const cwdTag = pathBasename(entry.cwd)
+                  const clock = new Date(entry.createdAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`${styles.inboxItem}${entry.status === 'unread' ? ` ${styles.inboxItemUnread}` : ''}`}
+                      data-inbox-item={entry.id}
+                      data-severity={entry.kind}
+                      data-status={entry.status}
+                    >
+                      <div className={styles.rowText}>
+                        <div className={styles.previewTitle}>{entry.title}</div>
+                        <div className={styles.previewBody}>{entry.body}</div>
+                        <div className={styles.inboxMeta}>
+                          <span>{clock}</span>
+                          <span>{cwdTag || entry.sessionId}</span>
+                        </div>
+                      </div>
+                      {entry.status === 'unread' ? (
+                        <button
+                          type="button"
+                          className={styles.btn}
+                          data-inbox-read={entry.id}
+                          onClick={() => markInboxRead({ ids: [entry.id] })}
+                        >
+                          {t('settings.inboxMarkRead')}
+                        </button>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </div>
+            </>
+          ) : null}
+        </div>
+      </Card>
+
       <Card title={t('settings.group.events')} disabled={!settings.enabled}>
         {EVENT_ROWS.map((row) => (
           <SwitchRow
@@ -537,6 +682,30 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
                 }
               }}
               onBlur={(event) => setSetting('minDurationSeconds', clampMinDurationSeconds(Number(event.target.value)))}
+            />
+          </div>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <label className={styles.label} htmlFor="tn-coalesce-window">{t('settings.coalesceWindow')}</label>
+              <span className={styles.hint}>{t('settings.coalesceWindowHint')}</span>
+            </span>
+            <input
+              id="tn-coalesce-window"
+              type="number"
+              data-setting="coalesceWindowSeconds"
+              className={`${styles.input} ${styles.numberInput}`}
+              min={0}
+              max={MAX_COALESCE_WINDOW_SECONDS}
+              step={1}
+              value={settings.coalesceWindowSeconds}
+              onChange={(event) => {
+                if (event.target.value === '') return
+                const parsed = Number(event.target.value)
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_COALESCE_WINDOW_SECONDS) {
+                  setSetting('coalesceWindowSeconds', Math.round(parsed))
+                }
+              }}
+              onBlur={(event) => setSetting('coalesceWindowSeconds', clampCoalesceWindowSeconds(Number(event.target.value)))}
             />
           </div>
         </div>
