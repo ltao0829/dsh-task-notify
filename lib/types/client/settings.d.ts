@@ -4,8 +4,10 @@
  * always renders and its values survive independently of the host config.
  * @module @ltao0829/dsh-task-notify/client/settings
  */
+import { type OsChannelMode } from '../shared/bridge.ts';
 /** Which sound a reminder plays. */
 export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom';
+export type { OsChannelMode };
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
 /** When reminders should fire relative to window focus and active session. */
@@ -32,6 +34,8 @@ export interface TaskNotifySettings {
     ignoreSubagents: boolean;
     /** Also send an OS-level browser notification. */
     browser: boolean;
+    /** OS notification channel preference (`auto` lets loopback host handle OS popups). */
+    osChannel: OsChannelMode;
     /** Show unread completion count `(N)` in the window title when unfocused or in background. */
     titleBadge: boolean;
     /** Focus-based suppression policy. */

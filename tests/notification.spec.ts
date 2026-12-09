@@ -420,3 +420,29 @@ describe('sound modes, preview, and unlock', () => {
     await expect(requestBrowserNotificationPermission()).resolves.toBe('granted')
   })
 })
+
+describe('OS channel deduplication and loopback helper', () => {
+  it('suppresses browser Notification in auto mode when host native is ready on loopback, but allows remote or explicit browser mode', async () => {
+    const { willUseBrowserNotification } = await import('../src/client/notify.ts')
+    expect(willUseBrowserNotification({ browser: false, osChannel: 'browser', hostNativeAvailable: false })).toBe(false)
+    expect(willUseBrowserNotification({ browser: true, osChannel: 'auto', hostNativeAvailable: true })).toBe(false)
+    expect(willUseBrowserNotification({ browser: true, osChannel: 'host', hostNativeAvailable: true })).toBe(false)
+    expect(willUseBrowserNotification({ browser: true, osChannel: 'browser', hostNativeAvailable: true })).toBe(true)
+    expect(willUseBrowserNotification({ browser: true, osChannel: 'auto', hostNativeAvailable: false })).toBe(true)
+
+    const { shouldClientSendBrowserNotification, isLoopbackHost } = await import('../src/shared/bridge.ts')
+    expect(isLoopbackHost('LOCALHOST')).toBe(true)
+    expect(isLoopbackHost('127.0.0.1')).toBe(true)
+    expect(isLoopbackHost('[::1]')).toBe(true)
+    expect(isLoopbackHost('sub.localhost')).toBe(true)
+    expect(isLoopbackHost('192.168.1.50')).toBe(false)
+
+    expect(shouldClientSendBrowserNotification({
+      browser: true,
+      osChannel: 'auto',
+      hostNativeAvailable: true,
+      isLoopback: false,
+      isLinuxDesktopFallback: false,
+    })).toBe(true)
+  })
+})

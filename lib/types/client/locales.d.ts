@@ -31,6 +31,13 @@ export declare const zh: {
     'settings.ignoreSubagentsHint': string;
     'settings.browser': string;
     'settings.browserHint': string;
+    'settings.osChannel': string;
+    'settings.osChannelHint': string;
+    'settings.osChannelAuto': string;
+    'settings.osChannelHost': string;
+    'settings.osChannelBrowser': string;
+    'settings.hostConnected': string;
+    'settings.hostUnavailable': string;
     'settings.titleBadge': string;
     'settings.titleBadgeHint': string;
     'settings.focusPolicy': string;
@@ -136,6 +143,13 @@ export declare const en: {
     'settings.ignoreSubagentsHint': string;
     'settings.browser': string;
     'settings.browserHint': string;
+    'settings.osChannel': string;
+    'settings.osChannelHint': string;
+    'settings.osChannelAuto': string;
+    'settings.osChannelHost': string;
+    'settings.osChannelBrowser': string;
+    'settings.hostConnected': string;
+    'settings.hostUnavailable': string;
     'settings.titleBadge': string;
     'settings.titleBadgeHint': string;
     'settings.focusPolicy': string;

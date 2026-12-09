@@ -35,6 +35,7 @@ describe('task-notify settings store', () => {
       failure: true,
       ignoreSubagents: true,
       browser: true,
+      osChannel: 'auto',
       titleBadge: true,
       focusPolicy: 'always',
       soundMode: 'off',
@@ -57,6 +58,7 @@ describe('task-notify settings store', () => {
       enabled: false,
       focusPolicy: 'background-session',
       ignoreSubagents: false,
+      osChannel: 'host',
     }))
     const { getSettings } = await import('../src/client/settings.ts')
     expect(getSettings()).toMatchObject({
@@ -64,9 +66,16 @@ describe('task-notify settings store', () => {
       soundMode: 'chime',
       focusPolicy: 'background-session',
       ignoreSubagents: false,
+      osChannel: 'host',
       turn: true,
       volume: 1,
     })
+  })
+
+  it('whitelists invalid osChannel back to auto', async () => {
+    globalThis.localStorage!.setItem('dsh.taskNotify.v3', JSON.stringify({ osChannel: 'unknown-mode' }))
+    const { getSettings } = await import('../src/client/settings.ts')
+    expect(getSettings().osChannel).toBe('auto')
   })
 
   it('migrates the v2 record: toggles kept, the sound boolean becomes its mode, v2 key retired', async () => {

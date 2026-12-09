@@ -15,6 +15,11 @@
  */
 
 import type { CompletionEvent } from '../detect.ts'
+import {
+  isLoopbackHost,
+  shouldClientSendBrowserNotification,
+  type OsChannelMode,
+} from '../shared/bridge.ts'
 import { isSafeSoundUrl, type SoundMode, type ToastPosition } from './settings.ts'
 import type { TaskNotifyTranslate } from './locales.ts'
 import styles from './notify.module.css'
@@ -32,8 +37,12 @@ export interface ResolvedNotification {
 
 /** Notification channels and presentation options the watcher may use. */
 export interface NotifyOptions {
-  /** Whether to send a browser Notification, when permission is granted. */
+  /** Whether to send an OS-level notification (browser Notification or host native). */
   browser: boolean
+  /** Preferred OS notification channel (`auto` deduplicates host vs browser). */
+  osChannel?: OsChannelMode
+  /** Whether the host bridge reported native OS notification support. */
+  hostNativeAvailable?: boolean
   /** Which sound to play (`'off'` plays nothing). */
   sound: SoundMode
   /** Audio URL for `sound: 'custom'`; an empty or unsafe URL falls back to the built-in two-tone. */
@@ -171,7 +180,7 @@ export function resolveNotification(
 export function notifyEvent(event: CompletionEvent, options: NotifyOptions, t: TaskNotifyTranslate): void {
   const resolved = resolveNotification(event, options, t)
   showToast(resolved, options.toastSeconds, options.toastPosition ?? 'bottom-right', t('toast.close'))
-  if (options.browser) showBrowserNotification(resolved)
+  if (options.browser) showBrowserNotification(resolved, options)
   if (options.sound !== 'off') playSound(options.sound, options.volume ?? 1, options.soundUrl ?? '')
 }
 
@@ -343,9 +352,36 @@ function isNativeLinuxDesktop(): boolean {
   return /linux/i.test(platform) && !/android/i.test(nav.userAgent ?? '')
 }
 
-/** Send an OS-level notification, no-oping without permission, support, or on Linux desktop. */
-function showBrowserNotification(notification: ResolvedNotification): void {
-  if (isNativeLinuxDesktop()) return
+/** Whether the current browser page is served from a local loopback host. */
+export function isCurrentOriginLoopback(): boolean {
+  if (typeof window === 'undefined') return true
+  const hostname = window.location?.hostname
+  if (typeof hostname !== 'string' || hostname === '') return true
+  return isLoopbackHost(hostname)
+}
+
+/**
+ * Whether this browser half should emit a Web `Notification` given channel
+ * preference, host native availability, and loopback origin check.
+ */
+export function willUseBrowserNotification(
+  options: Pick<NotifyOptions, 'browser' | 'osChannel' | 'hostNativeAvailable'>,
+): boolean {
+  return shouldClientSendBrowserNotification({
+    browser: options.browser,
+    osChannel: options.osChannel ?? 'auto',
+    hostNativeAvailable: options.hostNativeAvailable === true,
+    isLoopback: isCurrentOriginLoopback(),
+    isLinuxDesktopFallback: isNativeLinuxDesktop(),
+  })
+}
+
+/** Send an OS-level browser notification when permitted and not handled by the host. */
+function showBrowserNotification(
+  notification: ResolvedNotification,
+  options: Pick<NotifyOptions, 'browser' | 'osChannel' | 'hostNativeAvailable'>,
+): void {
+  if (!willUseBrowserNotification(options)) return
   if (typeof Notification === 'undefined') return
   if (Notification.permission !== 'granted') return
   try {

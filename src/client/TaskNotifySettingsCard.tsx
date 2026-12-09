@@ -9,6 +9,11 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import {
+  getHostBridgeStatus,
+  subscribeHostBridgeStatus,
+  triggerHostTestNotification,
+} from './host-bridge.ts'
 import type { SettingsCardKey, TaskNotifyTranslate } from './locales.ts'
 import {
   exportSettingsJson,
@@ -20,6 +25,7 @@ import {
   setSetting,
   subscribeSettings,
   type FocusPolicy,
+  type OsChannelMode,
   type SettingsImportErrorCode,
   type SoundMode,
   type TaskNotifySettings,
@@ -30,6 +36,7 @@ import {
   previewSound,
   requestBrowserNotificationPermission,
   resolveNotification,
+  willUseBrowserNotification,
 } from './notify.ts'
 import styles from './TaskNotifySettingsCard.module.css'
 
@@ -89,6 +96,12 @@ const FOCUS_OPTIONS: ReadonlyArray<{ value: FocusPolicy; label: SettingsCardKey 
   { value: 'always', label: 'settings.focusAlways' },
   { value: 'background-session', label: 'settings.focusBackgroundSession' },
   { value: 'unfocused', label: 'settings.focusUnfocused' },
+]
+
+const OS_CHANNEL_OPTIONS: ReadonlyArray<{ value: OsChannelMode; label: SettingsCardKey }> = [
+  { value: 'auto', label: 'settings.osChannelAuto' },
+  { value: 'host', label: 'settings.osChannelHost' },
+  { value: 'browser', label: 'settings.osChannelBrowser' },
 ]
 
 const PLACEHOLDERS = ['{title}', '{session}', '{kind}'] as const
@@ -192,6 +205,7 @@ function selectRecentSessions(list: {
 export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
   const t = props.t as TaskNotifyTranslate
   const settings = useSyncExternalStore(subscribeSettings, getSettings)
+  const hostStatus = useSyncExternalStore(subscribeHostBridgeStatus, getHostBridgeStatus)
   // DSH runtime supplies `useSessions` consistently; unit tests without the
   // full DSH provider omit it. The presence check stays invariant per mount.
   const recentSessions: RecentSessionItem[] = typeof props.useSessions === 'function'
@@ -348,13 +362,22 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
               </button>
             ) : null}
           </span>
+          {hostStatus?.hostNativeAvailable ? (
+            <span className={styles.pill} data-tone="ok" data-testid="tn-host-pill">
+              <span className={styles.pillDot} />
+              {`${t('settings.hostConnected')} (${hostStatus.platform})`}
+            </span>
+          ) : null}
           <button
             type="button"
             className={`${styles.btn} ${styles.btnPrimary}`}
             data-action="test-notify"
             onClick={() => {
-              previewNotification({
+              const hostNativeAvailable = hostStatus?.hostNativeAvailable === true
+              const previewOptions = {
                 browser: settings.browser,
+                osChannel: settings.osChannel,
+                hostNativeAvailable,
                 sound: settings.soundMode,
                 soundUrl: settings.soundUrl,
                 volume: settings.volume,
@@ -362,7 +385,16 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
                 toastSeconds: settings.toastSeconds,
                 templateTitle: settings.templateTitle,
                 templateBody: settings.templateBody,
-              }, t)
+              }
+              previewNotification(previewOptions, t)
+              if (
+                settings.browser
+                && hostNativeAvailable
+                && settings.osChannel !== 'browser'
+                && !willUseBrowserNotification(previewOptions)
+              ) {
+                void triggerHostTestNotification({ title: preview.title, body: preview.body })
+              }
             }}
           >
             {t('settings.testNotify')}
@@ -410,6 +442,31 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
             }}
           />
         ))}
+
+        {settings.browser ? (
+          <div className={`${styles.fieldBlock} ${styles.subRow}`}>
+            <div className={styles.fieldTop}>
+              <span className={styles.rowText}>
+                <span className={styles.label}>{t('settings.osChannel')}</span>
+                <span className={styles.hint}>{t('settings.osChannelHint')}</span>
+              </span>
+            </div>
+            <div className={styles.segmented} role="group" aria-label={t('settings.osChannel')}>
+              {OS_CHANNEL_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className={styles.segBtn}
+                  data-os-channel={option.value}
+                  aria-pressed={settings.osChannel === option.value}
+                  onClick={() => setSetting('osChannel', option.value)}
+                >
+                  {t(option.label)}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
 
         <div className={styles.fieldBlock}>
           <div className={styles.fieldTop}>

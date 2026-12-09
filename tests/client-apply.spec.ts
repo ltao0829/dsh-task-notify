@@ -5,6 +5,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { apply, inject } from '../src/client/index.ts'
+import { getHostBridgeStatus, resetHostBridgeStatusForTest } from '../src/client/host-bridge.ts'
 import { resetSettings, setSetting } from '../src/client/settings.ts'
 
 /** Minimal observable source with a test-only `set`. */
@@ -158,6 +159,7 @@ beforeEach(() => {
   document.body.innerHTML = ''
   clearToastsDom()
   localStorage.clear()
+  resetHostBridgeStatusForTest()
   resetSettings()
   document.title = 'DeepSeek Harness'
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
@@ -387,5 +389,42 @@ describe('apply(ctx)', () => {
     harness.list.set(listState({ a: { running: true, displayTitle: 'Deploy' } }))
     harness.list.set(listState({ a: { running: false, displayTitle: 'Deploy' } }))
     expect(toastText()).toBe('')
+  })
+
+  it('probes /api/task-notify/status on startup and deduplicates browser notifications on loopback host', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/task-notify/status') {
+        return new Response(JSON.stringify({
+          ok: true,
+          protocolVersion: 1,
+          platform: 'win32',
+          hostNativeAvailable: true,
+          backend: 'powershell',
+        }), { status: 200 })
+      }
+      return new Response('ok', { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const notifCtor = vi.fn()
+    vi.stubGlobal('Notification', Object.assign(notifCtor, {
+      permission: 'granted',
+      requestPermission: vi.fn(async () => 'granted'),
+    }))
+
+    const harness = createHarness()
+    apply(harness.ctx as never)
+    harness.start()
+    await vi.waitFor(() => {
+      expect(getHostBridgeStatus()?.hostNativeAvailable).toBe(true)
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/task-notify/settings', expect.objectContaining({ method: 'POST' }))
+    expect(fetchMock).toHaveBeenCalledWith('/api/task-notify/status', { method: 'GET' })
+
+    harness.list.set(listState({ a: { running: true, displayTitle: 'Build' } }))
+    harness.list.set(listState({ a: { running: false, displayTitle: 'Build' } }))
+    expect(toastText()).toContain('Build')
+    expect(notifCtor).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
   })
 })

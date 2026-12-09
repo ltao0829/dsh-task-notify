@@ -11,23 +11,28 @@ import { getSettings, setSetting } from '../src/client/settings.ts'
 interface SpawnCall {
   cmd: string
   args: string[]
+  options?: { env?: Record<string, string | undefined>; windowsHide?: boolean }
   child: EventEmitter
 }
 
 const spawnCalls: SpawnCall[] = []
 let nextSpawnError: Error | undefined
 
-const spawnMock = vi.fn((cmd: string, args: string[]) => {
+const spawnMock = vi.fn((
+  cmd: string,
+  args: string[],
+  options?: { env?: Record<string, string | undefined>; windowsHide?: boolean },
+) => {
   if (nextSpawnError !== undefined && cmd === 'notify-send') {
     const err = nextSpawnError
     nextSpawnError = undefined
     const child = new EventEmitter()
-    spawnCalls.push({ cmd, args, child })
+    spawnCalls.push({ cmd, args, options, child })
     queueMicrotask(() => child.emit('error', err))
     return child
   }
   const child = new EventEmitter()
-  spawnCalls.push({ cmd, args, child })
+  spawnCalls.push({ cmd, args, options, child })
   return child
 })
 
@@ -45,13 +50,14 @@ interface RouteSpec {
 interface HostHarness {
   emit: (event: string, ...args: unknown[]) => void
   route: RouteSpec | undefined
+  routes: Map<string, RouteSpec>
   titles: Map<object, { title?: string }>
 }
 
 async function setupHost(withConnection = true): Promise<HostHarness> {
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
   const titles = new Map<object, { title?: string }>()
-  let registered: RouteSpec | undefined
+  const routes = new Map<string, RouteSpec>()
 
   const ctx = {
     on(event: string, fn: (...args: unknown[]) => void) {
@@ -67,7 +73,7 @@ async function setupHost(withConnection = true): Promise<HostHarness> {
         return {
           fetch: {
             register(route: RouteSpec) {
-              registered = route
+              routes.set(route.path, route)
               return async () => {}
             },
           },
@@ -87,8 +93,9 @@ async function setupHost(withConnection = true): Promise<HostHarness> {
       for (const fn of listeners.get(event) ?? []) fn(...args)
     },
     get route() {
-      return registered
+      return routes.get('/api/task-notify/settings')
     },
+    routes,
     titles,
   }
 }
@@ -118,16 +125,145 @@ describe('Linux host notification backend', () => {
     vi.unstubAllGlobals()
   })
 
-  it('no-ops on non-Linux platforms and stub contexts without hooks', async () => {
+  it('no-ops on stub contexts without hooks and reports unsupported platforms cleanly', async () => {
     const { apply } = await import('../src/index.ts')
-    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
-    const registered = vi.fn()
-    apply({ on: registered, get: vi.fn() } as never)
-    expect(registered).not.toHaveBeenCalled()
-
-    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+    expect(() => apply(null as never)).not.toThrow()
     expect(() => apply({} as never)).not.toThrow()
+
+    Object.defineProperty(process, 'platform', { value: 'freebsd', configurable: true })
+    const host = await setupHost()
+    const statusRes = await host.routes.get('/api/task-notify/status')!.fetch(
+      new Request('http://localhost/api/task-notify/status', { method: 'GET' }),
+    )
+    expect(statusRes.status).toBe(200)
+    expect(await statusRes.json()).toEqual({
+      ok: true,
+      protocolVersion: 1,
+      platform: 'freebsd',
+      hostNativeAvailable: false,
+      backend: 'unsupported',
+    })
+
+    const testRes = await host.routes.get('/api/task-notify/test')!.fetch(
+      new Request('http://localhost/api/task-notify/test', { method: 'POST', body: '{}' }),
+    )
+    expect(testRes.status).toBe(501)
     expect(spawnCalls).toHaveLength(0)
+  })
+
+  it('dispatches native notifications on win32 and darwin without script injection and handles status/test routes', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    const winHost = await setupHost()
+    const winStatus = await (
+      await winHost.routes.get('/api/task-notify/status')!.fetch(
+        new Request('http://localhost/api/task-notify/status'),
+      )
+    ).json()
+    expect(winStatus).toEqual({
+      ok: true,
+      protocolVersion: 1,
+      platform: 'win32',
+      hostNativeAvailable: true,
+      backend: 'powershell',
+    })
+
+    const winSession = { id: 'win-1', header: { cwd: 'C:\\repo\\dsh-task-notify' } }
+    winHost.titles.set(winSession, { title: '"); Remove-Item C:\\bad; #' })
+    winHost.emit('agent/status', { agent: { session: winSession }, status: 'running' })
+    winHost.emit('agent/status', { agent: { session: winSession }, status: 'idle' })
+    expect(spawnCalls).toHaveLength(1)
+    expect(spawnCalls[0].cmd).toBe('powershell.exe')
+    expect(spawnCalls[0].options?.windowsHide).toBe(true)
+    expect(spawnCalls[0].options?.env?.DSH_TN_TITLE).toBe('Turn finished')
+    expect(spawnCalls[0].options?.env?.DSH_TN_BODY).toBe('"); Remove-Item C:\\bad; #')
+    expect(spawnCalls[0].args.join(' ')).not.toContain('Remove-Item')
+
+    const winTestRes = await winHost.routes.get('/api/task-notify/test')!.fetch(
+      new Request('http://localhost/api/task-notify/test', { method: 'POST', body: '' }),
+    )
+    expect(winTestRes.status).toBe(200)
+    expect(await winTestRes.json()).toEqual({ ok: true, backend: 'powershell' })
+    expect(spawnCalls).toHaveLength(2)
+
+    spawnCalls.length = 0
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+    const macHost = await setupHost()
+    const macTestRes = await macHost.routes.get('/api/task-notify/test')!.fetch(
+      new Request('http://localhost/api/task-notify/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Mac Title', body: 'Mac "Body"', lang: 'zh' }),
+      }),
+    )
+    expect(macTestRes.status).toBe(200)
+    expect(spawnCalls).toHaveLength(1)
+    expect(spawnCalls[0].cmd).toBe('osascript')
+    expect(spawnCalls[0].args.slice(-3)).toEqual(['--', 'Mac Title', 'Mac "Body"'])
+  })
+
+  it('rejects oversized bodies with 413 and malformed test payloads with 400, and honors osChannel/ignoreSubagents', async () => {
+    const host = await setupHost()
+    const hugeBody = JSON.stringify({ settings: { templateBody: 'a'.repeat(70 * 1024) } })
+    const res413 = await postSettings(host.route!, null, hugeBody)
+    expect(res413.status).toBe(413)
+
+    const test400 = await host.routes.get('/api/task-notify/test')!.fetch(
+      new Request('http://localhost/api/task-notify/test', { method: 'POST', body: '{bad' }),
+    )
+    expect(test400.status).toBe(400)
+
+    // osChannel: 'browser' suppresses host native notifications even when enabled.
+    await postSettings(host.route!, { settings: { osChannel: 'browser', ignoreSubagents: false } })
+    const subSession = { id: 'sub-allowed', header: { origin: 'subagent' as const } }
+    host.emit('agent/status', { agent: { session: subSession }, status: 'running' })
+    host.emit('agent/status', { agent: { session: subSession }, status: 'idle' })
+    expect(spawnCalls).toHaveLength(0)
+
+    // Switching back to 'auto' allows subagent turns when ignoreSubagents is false.
+    await postSettings(host.route!, { settings: { osChannel: 'auto', ignoreSubagents: false } })
+    host.emit('agent/status', { agent: { session: subSession }, status: 'running' })
+    host.emit('agent/status', { agent: { session: subSession }, status: 'idle' })
+    expect(spawnCalls).toHaveLength(1)
+  })
+
+  it('mounts host bridge lazily when Cordis ctx.inject resolves connection asynchronously', async () => {
+    const routes = new Map<string, RouteSpec>()
+    let injectDeps: string[] | undefined
+    let injectCb: ((ctx: unknown) => unknown) | undefined
+
+    const { apply } = await import('../src/index.ts')
+    apply({
+      on: vi.fn(),
+      get: () => undefined,
+      inject(deps: string[], cb: (ctx: unknown) => unknown) {
+        injectDeps = deps
+        injectCb = cb
+      },
+    } as never)
+
+    expect(injectDeps).toEqual(['connection'])
+    expect(routes.size).toBe(0)
+
+    const disposer = injectCb!({
+      get: (service: string) => service === 'connection'
+        ? {
+            fetch: {
+              register(route: RouteSpec) {
+                routes.set(route.path, route)
+                return async () => { routes.delete(route.path) }
+              },
+            },
+          }
+        : undefined,
+    }) as (() => Promise<void>) | undefined
+
+    expect([...routes.keys()].sort()).toEqual([
+      '/api/task-notify/settings',
+      '/api/task-notify/status',
+      '/api/task-notify/test',
+    ])
+    await disposer?.()
+    expect(routes.size).toBe(0)
   })
 
   it('handles settings bridge POST 200, sanitization, and 400 on malformed/non-object bodies', async () => {

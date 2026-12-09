@@ -31,6 +31,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { diffCompletions, toSnapshotView, type SnapshotView } from '../detect.ts'
+import { getHostBridgeStatus, probeHostBridge, pushSettingsToHost } from './host-bridge.ts'
 import { ensureAudioUnlock, notifyEvent, type NotifyOptions } from './notify.ts'
 import { NS, en, zh } from './locales.ts'
 import { getSettings, isQuietTime, subscribeSettings, type TaskNotifySettings } from './settings.ts'
@@ -48,6 +49,8 @@ const FAILURE_COALESCE_MS = 1500
 export function optionsFor(cfg: TaskNotifySettings): NotifyOptions {
   return {
     browser: cfg.browser,
+    osChannel: cfg.osChannel,
+    hostNativeAvailable: getHostBridgeStatus()?.hostNativeAvailable === true,
     sound: cfg.soundMode,
     soundUrl: cfg.soundUrl,
     volume: cfg.volume,
@@ -99,25 +102,14 @@ export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'task-notify: dictionaries')
   const t = ctx.locale.bind(NS)
 
-  // Seed the host native backend with the current settings and UI language
-  // once at startup; every later settings change re-pushes on its own.
-  if (typeof fetch === 'function') {
-    try {
-      const localeSnapshot = (
-        ctx.locale as { getSnapshot?: () => { active?: string } } | undefined
-      )?.getSnapshot?.()
-      void Promise.resolve(fetch('/api/task-notify/settings', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          settings: getSettings(),
-          lang: localeSnapshot?.active === 'zh' ? 'zh' : 'en',
-        }),
-      })).catch(() => {})
-    } catch {
-      // No bridge (headless host) or transient failure; local behavior continues.
-    }
-  }
+  // Seed the host native backend with current settings and probe its platform
+  // capability once at startup; later setting edits re-push on their own.
+  const localeSnapshot = (
+    ctx.locale as { getSnapshot?: () => { active?: string } } | undefined
+  )?.getSnapshot?.()
+  const initialLang = localeSnapshot?.active === 'zh' ? 'zh' : 'en'
+  pushSettingsToHost(getSettings(), initialLang)
+  void probeHostBridge()
 
   ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({
     name: 'settings.plugins.tab',

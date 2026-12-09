@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { zh, type SettingsCardKey } from '../src/client/locales.ts'
 import { clearToasts } from '../src/client/notify.ts'
+import { probeHostBridge, resetHostBridgeStatusForTest } from '../src/client/host-bridge.ts'
 import { exportSettingsJson, getSettings, resetSettings, setSetting, type TaskNotifySettings } from '../src/client/settings.ts'
 import { TaskNotifySettingsCard, type TaskNotifySettingsCardProps } from '../src/client/TaskNotifySettingsCard.tsx'
 
@@ -37,6 +38,7 @@ const DEFAULTS: TaskNotifySettings = {
   failure: true,
   ignoreSubagents: true,
   browser: true,
+  osChannel: 'auto',
   titleBadge: true,
   focusPolicy: 'always',
   soundMode: 'off',
@@ -85,6 +87,8 @@ async function click(node: Element): Promise<void> {
 
 beforeEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  resetHostBridgeStatusForTest()
   globalThis.localStorage = memoryStorage()
   for (const key of Object.keys(DEFAULTS) as (keyof TaskNotifySettings)[]) {
     setSetting(key, DEFAULTS[key])
@@ -320,5 +324,36 @@ describe('TaskNotifySettingsCard', () => {
     await renderCard()
     expect(getSettings()).toMatchObject(DEFAULTS)
     expect(container.querySelector<HTMLSelectElement>('[data-setting="toastPosition"]')!.value).toBe('bottom-right')
+  })
+
+  it('displays host native pill, switches osChannel, and triggers host test notification cleanly', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/api/task-notify/status') {
+        return new Response(JSON.stringify({
+          ok: true,
+          protocolVersion: 1,
+          platform: 'win32',
+          hostNativeAvailable: true,
+          backend: 'powershell',
+        }), { status: 200 })
+      }
+      if (url === '/api/task-notify/test') {
+        return new Response(JSON.stringify({ ok: true, backend: 'powershell' }), { status: 200 })
+      }
+      return new Response('ok', { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await probeHostBridge()
+    await renderCard()
+    expect(container.querySelector('[data-testid="tn-host-pill"]')?.textContent).toContain('宿主通知已就绪 (win32)')
+
+    const hostBtn = container.querySelector<HTMLButtonElement>('[data-os-channel="host"]')!
+    await click(hostBtn)
+    expect(getSettings().osChannel).toBe('host')
+    expect(hostBtn.getAttribute('aria-pressed')).toBe('true')
+
+    await click(container.querySelector('[data-action="test-notify"]')!)
+    expect(fetchMock).toHaveBeenCalledWith('/api/task-notify/test', expect.objectContaining({ method: 'POST' }))
   })
 })

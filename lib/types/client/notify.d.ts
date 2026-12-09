@@ -14,6 +14,7 @@
  * @module @ltao0829/dsh-task-notify/client/notify
  */
 import type { CompletionEvent } from '../detect.ts';
+import { type OsChannelMode } from '../shared/bridge.ts';
 import { type SoundMode, type ToastPosition } from './settings.ts';
 import type { TaskNotifyTranslate } from './locales.ts';
 /** Visual severity tone for a reminder toast. */
@@ -27,8 +28,12 @@ export interface ResolvedNotification {
 }
 /** Notification channels and presentation options the watcher may use. */
 export interface NotifyOptions {
-    /** Whether to send a browser Notification, when permission is granted. */
+    /** Whether to send an OS-level notification (browser Notification or host native). */
     browser: boolean;
+    /** Preferred OS notification channel (`auto` deduplicates host vs browser). */
+    osChannel?: OsChannelMode;
+    /** Whether the host bridge reported native OS notification support. */
+    hostNativeAvailable?: boolean;
     /** Which sound to play (`'off'` plays nothing). */
     sound: SoundMode;
     /** Audio URL for `sound: 'custom'`; an empty or unsafe URL falls back to the built-in two-tone. */
@@ -54,6 +59,13 @@ export declare function resolveNotification(event: CompletionEvent, options: Pic
 export declare function notifyEvent(event: CompletionEvent, options: NotifyOptions, t: TaskNotifyTranslate): void;
 /** Dismiss all active toasts and remove the toast host container. */
 export declare function clearToasts(): void;
+/** Whether the current browser page is served from a local loopback host. */
+export declare function isCurrentOriginLoopback(): boolean;
+/**
+ * Whether this browser half should emit a Web `Notification` given channel
+ * preference, host native availability, and loopback origin check.
+ */
+export declare function willUseBrowserNotification(options: Pick<NotifyOptions, 'browser' | 'osChannel' | 'hostNativeAvailable'>): boolean;
 /**
  * Request browser-notification permission. Must be called from a user gesture
  * (the settings card's save handler does this when the toggle is enabled).

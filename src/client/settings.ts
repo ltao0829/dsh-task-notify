@@ -5,8 +5,17 @@
  * @module @ltao0829/dsh-task-notify/client/settings
  */
 
+import {
+  isQuietWindow,
+  OS_CHANNEL_MODES,
+  type OsChannelMode,
+} from '../shared/bridge.ts'
+import { pushSettingsToHost } from './host-bridge.ts'
+
 /** Which sound a reminder plays. */
 export type SoundMode = 'off' | 'single' | 'double' | 'chime' | 'custom'
+
+export type { OsChannelMode }
 
 /** Screen corner the toast column docks to. */
 export type ToastPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left'
@@ -36,6 +45,8 @@ export interface TaskNotifySettings {
   ignoreSubagents: boolean
   /** Also send an OS-level browser notification. */
   browser: boolean
+  /** OS notification channel preference (`auto` lets loopback host handle OS popups). */
+  osChannel: OsChannelMode
   /** Show unread completion count `(N)` in the window title when unfocused or in background. */
   titleBadge: boolean
   /** Focus-based suppression policy. */
@@ -73,6 +84,7 @@ const DEFAULTS: TaskNotifySettings = {
   failure: true,
   ignoreSubagents: true,
   browser: true,
+  osChannel: 'auto',
   titleBadge: true,
   focusPolicy: 'always',
   soundMode: 'off',
@@ -198,6 +210,7 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     failure: bool(parsed.failure, DEFAULTS.failure),
     ignoreSubagents: bool(parsed.ignoreSubagents, DEFAULTS.ignoreSubagents),
     browser: bool(parsed.browser, DEFAULTS.browser),
+    osChannel: whitelist(parsed.osChannel, OS_CHANNEL_MODES, DEFAULTS.osChannel),
     titleBadge: bool(parsed.titleBadge, DEFAULTS.titleBadge),
     focusPolicy: whitelist(parsed.focusPolicy, FOCUS_POLICIES, DEFAULTS.focusPolicy),
     soundMode: whitelist(parsed.soundMode, SOUND_MODES, DEFAULTS.soundMode),
@@ -283,28 +296,11 @@ export function getSettings(): TaskNotifySettings {
   return current
 }
 
-/** POST target of the host native backend's settings bridge. */
-const NATIVE_BRIDGE_PATH = '/api/task-notify/settings'
-
-/** Best-effort push of the current settings to the host native backend. */
-function pushSettingsToNative(settings: TaskNotifySettings): void {
-  if (typeof fetch !== 'function') return
-  try {
-    void Promise.resolve(fetch(NATIVE_BRIDGE_PATH, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ settings }),
-    })).catch(() => {})
-  } catch {
-    // No bridge (headless host) or transient failure; local behavior continues.
-  }
-}
-
 /** Set one field, sanitize, persist, sync to native host if present, and notify subscribers. */
 export function setSetting<K extends keyof TaskNotifySettings>(key: K, value: TaskNotifySettings[K]): void {
   current = sanitize({ ...current, [key]: value })
   persist()
-  pushSettingsToNative(current)
+  pushSettingsToHost(current)
   emit()
 }
 
@@ -312,7 +308,7 @@ export function setSetting<K extends keyof TaskNotifySettings>(key: K, value: Ta
 export function setSettings(patch: Partial<TaskNotifySettings>): void {
   current = sanitize({ ...current, ...patch })
   persist()
-  pushSettingsToNative(current)
+  pushSettingsToHost(current)
   emit()
 }
 
@@ -320,7 +316,7 @@ export function setSettings(patch: Partial<TaskNotifySettings>): void {
 export function resetSettings(): void {
   current = defaultSettings()
   persist()
-  pushSettingsToNative(current)
+  pushSettingsToHost(current)
   emit()
 }
 
@@ -368,7 +364,7 @@ export function importSettingsJson(rawText: string): SettingsImportResult {
   const next = sanitize(rawSettings as Partial<TaskNotifySettings>)
   current = next
   persist()
-  pushSettingsToNative(current)
+  pushSettingsToHost(current)
   emit()
   return { ok: true, settings: next }
 }
@@ -377,16 +373,6 @@ export function importSettingsJson(rawText: string): SettingsImportResult {
 export function subscribeSettings(listener: () => void): () => void {
   listeners.add(listener)
   return () => { listeners.delete(listener) }
-}
-
-/** `HH:MM` → minutes since midnight, or `null` when malformed. */
-function parseClock(value: string): number | null {
-  const match = /^(\d{2}):(\d{2})$/.exec(value)
-  if (match === null) return null
-  const hours = Number(match[1])
-  const minutes = Number(match[2])
-  if (hours > 23 || minutes > 59) return null
-  return hours * 60 + minutes
 }
 
 /**
@@ -401,10 +387,5 @@ function parseClock(value: string): number | null {
  * @returns true when reminders should be suppressed.
  */
 export function isQuietTime(settings: TaskNotifySettings, now: Date = new Date()): boolean {
-  if (!settings.quietEnabled) return false
-  const from = parseClock(settings.quietFrom)
-  const to = parseClock(settings.quietTo)
-  if (from === null || to === null || from === to) return false
-  const minutes = now.getHours() * 60 + now.getMinutes()
-  return from < to ? minutes >= from && minutes < to : minutes >= from || minutes < to
+  return isQuietWindow(settings, now)
 }

@@ -1,70 +1,42 @@
 /**
- * dsh-task-notify host half: native Linux notification backend.
+ * dsh-task-notify host half: unified cross-platform native notification backend
+ * and settings/status bridge.
  *
- * The browser half renders in-page toasts, sound, and (on other platforms)
- * web notifications. On Linux this host half owns the OS-notification channel
- * through `notify-send` (with a `gdbus` D-Bus fallback if `notify-send` is
- * unavailable), so reminders fire from a headless deployment, a closed tab,
- * or regardless of browser web-notification quirks. The client half suppresses
- * its own browser notification on Linux desktops, leaving one OS channel.
- *
- * Settings cross the HTTP bridge the browser already shares with the host:
- * the client POSTs its localStorage settings (and UI language) to
- * `/api/task-notify/settings` on startup and on every change. Until the first
- * POST, defaults apply.
+ * The browser half renders in-page toasts, sound, and fallback web notifications.
+ * On Windows, macOS, and Linux, this host half owns native OS notifications so
+ * reminders still fire from a headless deployment or closed browser tab while
+ * avoiding duplicate OS popups on loopback desktop/web sessions.
  *
  * Scope boundaries:
- * - No audio or urgency control on Linux native notifications.
- * - Review-kind events (plan approval / question) are not mirrored host-side;
- *   the browser half covers them while a tab is open.
- * - Turn/failure events for subagent sessions are skipped; their outcome is
- *   announced by the parent's background-job notification.
+ * - No audio or urgency control on OS native notifications (sound remains client-side).
+ * - Review-kind events (plan approval / question) are surfaced while a tab is open
+ *   in this stage; escalation across offline states is planned for later stages.
  * @module @ltao0829/dsh-task-notify
  */
 
-import { spawn } from 'node:child_process'
 import { basename } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import { registerHostBridge, type ConnectionFetchService } from './host/bridge.ts'
+import {
+  isSupportedNativePlatform,
+  nativeBackendForPlatform,
+  sendNativeNotification,
+} from './host/native-notify.ts'
+import {
+  BRIDGE_PROTOCOL_VERSION,
+  DEFAULT_HOST_SETTINGS,
+  isQuietWindow,
+  sanitizeHostSettings,
+  shouldHostSendNativeNotification,
+  type HostBridgeLang,
+  type HostBridgeSettings,
+} from './shared/bridge.ts'
 
 /** Stable cordis plugin name (matches the cordis.patch.yml insert id). */
 export const name = 'task-notify'
 
-/** No required host services; the settings bridge is registered when connection exists. */
+/** No required host services; the bridge mounts whenever `connection` is present. */
 export const inject = [] as const
-
-/** POST target the client settings bridge writes to. */
-const ROUTE_PATH = '/api/task-notify/settings'
-
-/** Settings subset the native backend honors, sanitized from bridge POSTs. */
-interface NativeSettings {
-  enabled: boolean
-  turn: boolean
-  job: boolean
-  failure: boolean
-  browser: boolean
-  allSessions: boolean
-  quietEnabled: boolean
-  quietFrom: string
-  quietTo: string
-  templateTitle: string
-  templateBody: string
-  mutedSessions: string[]
-}
-
-const DEFAULT_SETTINGS: NativeSettings = {
-  enabled: true,
-  turn: true,
-  job: true,
-  failure: true,
-  browser: true,
-  allSessions: false,
-  quietEnabled: false,
-  quietFrom: '22:00',
-  quietTo: '08:00',
-  templateTitle: '',
-  templateBody: '',
-  mutedSessions: [],
-}
 
 /** Event text mirroring the client half's `task-notify` locale dictionaries. */
 const TEXT = {
@@ -74,6 +46,8 @@ const TEXT = {
     jobFailed: '后台任务失败',
     jobKilled: '后台任务被终止',
     failure: '任务失败',
+    testTitle: '任务完成提醒测试',
+    testBody: 'DeepSeek Harness 宿主系统通知通道工作正常',
   },
   en: {
     turn: 'Turn finished',
@@ -81,10 +55,10 @@ const TEXT = {
     jobFailed: 'Background job failed',
     jobKilled: 'Background job was killed',
     failure: 'Task failed',
+    testTitle: 'Task notify test',
+    testBody: 'DeepSeek Harness host OS notification channel is ready',
   },
 } as const
-
-type Lang = keyof typeof TEXT
 
 /** One completion event, shaped after the client half's CompletionEvent. */
 interface NativeEvent {
@@ -123,62 +97,12 @@ interface HostContext {
   on(event: 'agent/error', listener: (payload: { agent: NativeAgent; error: unknown }) => void): void
   on(event: 'session/event', listener: (session: NativeSession, event: SessionEventPayload) => void): void
   get(name: 'sessionTitle'): { get(session: NativeSession): { title?: string } | undefined } | undefined
-  get(name: 'connection'): { fetch: { register(route: unknown): () => Promise<void> } } | undefined
-  effect?(callback: () => void | (() => void), label?: string): void
+  get(name: 'connection'): ConnectionFetchService | undefined
+  inject?(deps: string[], callback: (ctx: HostContext) => unknown): unknown
+  effect?(callback: () => void | (() => void | Promise<void>), label?: string): void
 }
 
 const TEMPLATE_PLACEHOLDER = /\{(title|session|kind)\}/g
-const HH_MM = /^([01]\d|2[0-3]):([0-5]\d)$/
-
-/**
- * Coerce one bridge payload into a full settings object. Unknown or malformed
- * fields fall back to defaults; a non-object or array payload yields
- * `undefined` (caller keeps the previous settings).
- */
-function sanitize(raw: unknown): NativeSettings | undefined {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  const src = raw as Record<string, unknown>
-  const bool = (key: keyof NativeSettings): boolean =>
-    typeof src[key] === 'boolean' ? (src[key] as boolean) : DEFAULT_SETTINGS[key] as boolean
-  const str = (key: 'quietFrom' | 'quietTo', fallback: string): string => {
-    const value = src[key]
-    return typeof value === 'string' && HH_MM.test(value) ? value : fallback
-  }
-  const text = (key: 'templateTitle' | 'templateBody'): string =>
-    typeof src[key] === 'string' ? (src[key] as string) : ''
-  const muted = src.mutedSessions
-  return {
-    enabled: bool('enabled'),
-    turn: bool('turn'),
-    job: bool('job'),
-    failure: bool('failure'),
-    browser: bool('browser'),
-    allSessions: bool('allSessions'),
-    quietEnabled: bool('quietEnabled'),
-    quietFrom: str('quietFrom', DEFAULT_SETTINGS.quietFrom),
-    quietTo: str('quietTo', DEFAULT_SETTINGS.quietTo),
-    templateTitle: text('templateTitle'),
-    templateBody: text('templateBody'),
-    mutedSessions: Array.isArray(muted) ? muted.filter((v): v is string => typeof v === 'string') : [],
-  }
-}
-
-/** Minutes since midnight for a valid `HH:MM` string, or `null` on failure. */
-function parseClockMinutes(hm: string): number | null {
-  const match = HH_MM.exec(hm)
-  if (match === null) return null
-  return Number(match[1]) * 60 + Number(match[2])
-}
-
-/** Mirrors the client half's `isQuietTime` (zero-length disables; overnight wraps midnight). */
-function isQuiet(s: NativeSettings, now = new Date()): boolean {
-  if (!s.quietEnabled) return false
-  const from = parseClockMinutes(s.quietFrom)
-  const to = parseClockMinutes(s.quietTo)
-  if (from === null || to === null || from === to) return false
-  const current = now.getHours() * 60 + now.getMinutes()
-  return from < to ? current >= from && current < to : current >= from || current < to
-}
 
 /** One-line error message for a notification body. */
 function extractMessage(error: unknown): string {
@@ -191,61 +115,12 @@ function extractMessage(error: unknown): string {
   }
 }
 
-/** Dispatch notification via D-Bus org.freedesktop.Notifications as fallback. */
-function sendDbusNotification(title: string, body: string): void {
-  try {
-    const child = spawn(
-      'gdbus',
-      [
-        'call',
-        '--session',
-        '--dest',
-        'org.freedesktop.Notifications',
-        '--object-path',
-        '/org/freedesktop/Notifications',
-        '--method',
-        'org.freedesktop.Notifications.Notify',
-        'dsh',
-        '0',
-        '',
-        title,
-        body,
-        '[]',
-        '{}',
-        '6000',
-      ],
-      { stdio: 'ignore' },
-    )
-    child.on('error', () => {})
-  } catch {
-    // Missing gdbus or session bus: degrade to silence.
-  }
-}
-
-/** Send one native desktop notification via `notify-send`, falling back to D-Bus on ENOENT. */
-function sendLinuxNotification(title: string, body: string): void {
-  try {
-    const child = spawn('notify-send', ['-a', 'dsh', '-t', '6000', title, body], { stdio: 'ignore' })
-    child.on('error', (err) => {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        sendDbusNotification(title, body)
-      }
-    })
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      sendDbusNotification(title, body)
-    }
-  }
-}
-
 /**
- * Host entrypoint: Linux native notification backend.
- * On other platforms (or when passed a stub context without Cordis hooks),
- * this stays inert so the browser half owns notifications.
+ * Host entrypoint: unified native OS notification backend and bridge routes.
+ * Stays inert when passed a stub context without Cordis hooks.
  * @param ctx - host plugin context.
  */
 export function apply(ctx: Context): void {
-  if (process.platform !== 'linux') return
   if (
     ctx === null
     || typeof ctx !== 'object'
@@ -256,14 +131,13 @@ export function apply(ctx: Context): void {
   }
 
   const hostCtx = ctx as unknown as HostContext
-  let settings: NativeSettings = { ...DEFAULT_SETTINGS, mutedSessions: [] }
-  let lang: Lang = 'en'
+  let settings: HostBridgeSettings = { ...DEFAULT_HOST_SETTINGS, mutedSessions: [] }
+  let lang: HostBridgeLang = 'en'
   /** Session ids with a live agent turn (no baseline = no completion event). */
   const running = new Set<string>()
 
-  const titles = hostCtx.get('sessionTitle')
-
   const sessionTitleOf = (session: NativeSession | undefined): string => {
+    const titles = hostCtx.get('sessionTitle')
     const snapshot = session === undefined ? undefined : titles?.get(session)
     if (snapshot !== undefined && snapshot.title !== undefined && snapshot.title !== '') return snapshot.title
     const cwd = session?.header?.cwd
@@ -277,7 +151,8 @@ export function apply(ctx: Context): void {
   const isSubagentSession = (session: NativeSession | undefined): boolean =>
     session?.header?.origin === 'subagent'
 
-  const t = (key: keyof typeof TEXT.en): string => TEXT[lang][key]
+  const t = (key: keyof typeof TEXT.en, overrideLang?: HostBridgeLang): string =>
+    TEXT[overrideLang ?? lang][key]
 
   const titleOf = (event: NativeEvent): string => {
     if (event.kind === 'turn') return t('turn')
@@ -314,26 +189,32 @@ export function apply(ctx: Context): void {
   const renderTemplate = (template: string, event: NativeEvent): string =>
     template.replace(TEMPLATE_PLACEHOLDER, (_match, part: 'title' | 'session' | 'kind') => templateValue(part, event))
 
-  /** Fire one native notification through notify-send / D-Bus; failures degrade silently. */
+  /** Fire one native notification when host OS delivery is active; failures degrade silently. */
   const fire = (event: NativeEvent): void => {
-    if (!settings.enabled || !settings.browser) return
+    const hostNativeAvailable = isSupportedNativePlatform(process.platform)
+    if (!shouldHostSendNativeNotification({
+      enabled: settings.enabled,
+      browser: settings.browser,
+      osChannel: settings.osChannel,
+      hostNativeAvailable,
+    })) {
+      return
+    }
     if (event.kind === 'turn' && !settings.turn) return
     if (event.kind === 'failure' && !settings.failure) return
     if (event.kind === 'job') {
       const failed = event.job?.status === 'failed' || event.job?.status === 'killed'
       if (failed ? !settings.failure : !settings.job) return
     }
-    if (isQuiet(settings) || settings.mutedSessions.includes(event.sessionId)) return
+    if (isQuietWindow(settings) || settings.mutedSessions.includes(event.sessionId)) return
 
     const titleTemplate = settings.templateTitle.trim()
     const bodyTemplate = settings.templateBody.trim()
     const title = titleTemplate === '' ? titleOf(event) : renderTemplate(settings.templateTitle, event)
     const body = bodyTemplate === '' ? bodyOf(event) : renderTemplate(settings.templateBody, event)
-    sendLinuxNotification(title, body)
+    sendNativeNotification(title, body, process.platform)
   }
 
-  // One completed agent turn per running -> idle transition. Subagent turns
-  // are skipped: the parent's background-job notification announces them.
   hostCtx.on('agent/status', ({ agent, status }) => {
     const id = agent.session?.id
     if (id === undefined) return
@@ -341,12 +222,11 @@ export function apply(ctx: Context): void {
       running.add(id)
       return
     }
-    if (status === 'idle' && running.delete(id) && !isSubagentSession(agent.session)) {
+    if (status === 'idle' && running.delete(id) && !(settings.ignoreSubagents && isSubagentSession(agent.session))) {
       fire({ kind: 'turn', sessionId: id, title: sessionTitleOf(agent.session) })
     }
   })
 
-  // An agent dying mid-turn must not leave a stale "running" baseline behind.
   hostCtx.on('agent/disposed', ({ agent }) => {
     const id = agent.session?.id
     if (id !== undefined) running.delete(id)
@@ -354,7 +234,7 @@ export function apply(ctx: Context): void {
 
   hostCtx.on('agent/error', ({ agent, error }) => {
     const id = agent.session?.id
-    if (id === undefined || isSubagentSession(agent.session)) return
+    if (id === undefined || (settings.ignoreSubagents && isSubagentSession(agent.session))) return
     fire({
       kind: 'failure',
       sessionId: id,
@@ -378,34 +258,41 @@ export function apply(ctx: Context): void {
     })
   })
 
-  // Settings bridge: only mountable where the connection service exists
-  // (web deployments). Headless runs keep defaults; no bridge, no problem.
-  const connection = hostCtx.get('connection')
-  if (connection !== undefined) {
-    const registerBridge = () => connection.fetch.register({
-      path: ROUTE_PATH,
-      methods: ['POST'],
-      requestBody: 'buffered',
-      fetch: async (request: Request): Promise<Response> => {
-        try {
-          const body: unknown = await request.json()
-          if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-            return new Response('invalid body', { status: 400 })
-          }
-          const payload = body as Record<string, unknown>
-          if (payload.lang === 'zh' || payload.lang === 'en') lang = payload.lang
-          const next = sanitize(payload.settings)
-          if (next !== undefined) settings = next
-          return new Response('ok', { status: 200 })
-        } catch {
-          return new Response('invalid body', { status: 400 })
-        }
+  const mountBridge = (targetCtx: HostContext): (() => Promise<void>) | undefined => {
+    const connection = targetCtx.get('connection')
+    if (connection === undefined) return undefined
+    return registerHostBridge(connection, {
+      getStatus: () => ({
+        ok: true,
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        platform: process.platform,
+        hostNativeAvailable: isSupportedNativePlatform(process.platform),
+        backend: nativeBackendForPlatform(process.platform),
+      }),
+      onSettings: (payload) => {
+        if (payload.lang === 'zh' || payload.lang === 'en') lang = payload.lang
+        const next = sanitizeHostSettings(payload.settings)
+        if (next !== undefined) settings = next
+      },
+      onTest: ({ title, body, lang: overrideLang }) => {
+        const effectiveLang = overrideLang ?? lang
+        const resolvedTitle = title !== undefined && title.trim() !== '' ? title : t('testTitle', effectiveLang)
+        const resolvedBody = body !== undefined && body.trim() !== '' ? body : t('testBody', effectiveLang)
+        return sendNativeNotification(resolvedTitle, resolvedBody, process.platform)
       },
     })
+  }
+
+  // `connection` starts asynchronously after `webStartup` in `dsh web`, so wait
+  // via `ctx.inject(['connection'], ...)` when available (preserving headless
+  // runs where `connection` never appears), falling back to direct lookup in tests.
+  if (typeof hostCtx.inject === 'function') {
+    hostCtx.inject(['connection'], (connCtx) => mountBridge(connCtx))
+  } else if (hostCtx.get('connection') !== undefined) {
     if (typeof hostCtx.effect === 'function') {
-      hostCtx.effect(registerBridge, 'task-notify: settings bridge')
+      hostCtx.effect(() => mountBridge(hostCtx), 'task-notify: host bridge')
     } else {
-      registerBridge()
+      mountBridge(hostCtx)
     }
   }
 }
