@@ -14,7 +14,7 @@ import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-sess
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
 
 /** Job lifecycle states as seen on the wire. */
-export type JobStatus = JobView['status']
+export type JobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
 
 /** One pending interaction reduced to the two facts a reminder needs. */
 export interface PendingView {
@@ -29,6 +29,12 @@ export interface SessionRowView {
   running: boolean
   title?: string
   pending?: PendingView
+  /** Whether this session is a child subagent session. */
+  isSubagent?: boolean
+  /** Whether this session is currently retained by DSH's main view. */
+  isMainView?: boolean
+  /** Whether DSH marks this session as having an unread completion. */
+  completionUnread?: boolean
 }
 
 /** Minimal per-job view (only what the detector needs). */
@@ -66,13 +72,16 @@ export function isSettled(status: JobStatus): boolean {
 }
 
 /** Re-key the branded status map so plain session-id strings can read it. */
-function statusByStringKey(status: SessionStatusSnapshot): Map<string, { running?: boolean; pending?: PendingView }> {
-  const out = new Map<string, { running?: boolean; pending?: PendingView }>()
+function statusByStringKey(
+  status: SessionStatusSnapshot,
+): Map<string, { running?: boolean; pending?: PendingView; completionUnread?: boolean }> {
+  const out = new Map<string, { running?: boolean; pending?: PendingView; completionUnread?: boolean }>()
   for (const [id, value] of status) {
     const pending = value.pendingInteraction
     out.set(id, {
       ...(value.running === undefined ? {} : { running: value.running }),
       ...(pending === undefined ? {} : { pending: { key: pending.key, kind: pending.kind } }),
+      ...(value.completionUnread ? { completionUnread: true } : {}),
     })
   }
   return out
@@ -99,10 +108,15 @@ export function toSnapshotView(
   for (const [id, row] of Object.entries(list.byId) as [string, SessionSummary][]) {
     const observed = live.get(id)
     const pending = observed?.pending
+    const isSubagent = row.origin === 'subagent'
+    const isMainView = (row.retainedBy?.mainView ?? 0) > 0
     sessions[id] = {
       running: observed?.running ?? row.running,
       ...(row.displayTitle === undefined ? {} : { title: row.displayTitle }),
       ...(pending === undefined ? {} : { pending }),
+      ...(isSubagent ? { isSubagent: true } : {}),
+      ...(isMainView ? { isMainView: true } : {}),
+      ...(observed?.completionUnread ? { completionUnread: true } : {}),
     }
   }
   const jobsBySession: Record<string, JobRowView[]> = {}

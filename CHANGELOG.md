@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 Planned work is tracked in exactly one place: the [Roadmap](./README.md#roadmap) in `README.md`. This file records what has shipped, so an item appears here only once it is implemented — not when it is merely intended.
 
+### Added
+
+- **Powertools-inspired settings experience & interactive toasts.**
+  - Redesigned `TaskNotifySettingsCard` with CSS Modules (`TaskNotifySettingsCard.module.css`) using DSH 0.2 theme tokens: grouped setting cards, pill toggles, live status & notification permission badges (with one-click permission grant), one-click **Test reminder** & **Preview sound** buttons, clickable template placeholder chips with live toast preview, DSH live session mute chips driven by `props.useSessions`, and JSON **Export / Import / Reset** controls.
+  - Upgraded toast notifications (`notify.module.css` + `notify.ts`) with severity tones (`success` / `info` / `warning` / `error`), inline SVG icons, a dismiss button, and a hover-pausable countdown progress bar; clicking an OS notification focuses the window and closes the alert.
+  - Added a 3-note **Chime triad** Web Audio sound mode, `isSafeSoundUrl` scheme validation (blocking `javascript:` / `data:text/html` / `file:` / control chars), and cross-tab `storage` synchronization in `settings.ts`.
+- **DeepSeek Harness 0.2 deep adaptation.**
+  - Added a `(N)` window-title unread badge (`titleBadge`, default on) inspired by Agy Powertools, tracking `uiSession.sessionStatus` (`completionUnread` + `pendingInteraction`) and unfocused finished sessions with `MutationObserver` protection and clean teardown restoration.
+  - Added `focusPolicy` (`always` / `background-session` / `unfocused`) leveraging DSH 0.2's `retainedBy.mainView` and window focus/visibility state, plus `ignoreSubagents` (default on) filtering child sessions (`origin === 'subagent'`).
+  - Added `list.phase === 'ready'` hydration gating and 1500 ms `lastAgentError` → `turn` coalescing so failed turns do not emit a duplicate "Turn finished" reminder.
+- **Raised watcher and notification renderer test coverage.** `src/client/index.ts` rose to 88.63% statements / 76.61% branches / 100% functions / 93.3% lines, and `src/client/notify.ts` rose to 96.6% statements / 84.45% branches / 94.59% functions / 100% lines; global coverage thresholds in `vitest.config.ts` tightened to 89 / 80 / 90 / 93 against measured 91.38 / 82.6 / 92.56 / 95.09.
+
 ### Changed
 
 - **Sharpened the install-cooldown note against a measured run.** Four minutes after `0.3.0` published, the bare `dsh plugin add @ltao0829/dsh-task-notify` resolved to `0.1.0` — pnpm's `minimumReleaseAge` window admits the newest release *older* than 24 hours, which is not necessarily the immediately previous one — and DSH refused it with an explicit peer-mismatch error and restored `package.json`, the lockfile, and `node_modules`. Both READMEs now describe that instead of "silently resolves to the previous release".

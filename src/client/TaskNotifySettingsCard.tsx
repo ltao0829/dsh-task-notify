@@ -1,23 +1,37 @@
 /**
- * The task-notify settings page: always-visible controls over the
+ * The task-notify settings page: Powertools-inspired grouped cards over the
  * localStorage-backed settings store, contributed to the Plugins settings
  * section's `settings.plugins.tab` seat.
  *
- * DSH 0.2 replaced the old `settings.plugin.item` card list with three seats —
- * a whole page (`settings.section`), a page inside the Plugins section
- * (`settings.plugins.tab`), or one row in General (`settings.general.item`).
- * This plugin owns a page, so it renders its toggles and customization fields
- * as a form rather than as a single `<li>` card. Controls are native elements
- * styled with DSH 0.2 theme tokens: the client bundle may only require the
- * frozen platform module table, so no additional component library is pulled
- * in here.
+ * Uses native controls + CSS Modules styled with DSH 0.2 theme tokens so the
+ * client bundle never requires any module outside `build/platform-modules.json`.
  */
 
-import { useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { SettingsCardKey } from './locales.ts'
-import { getSettings, setSetting, subscribeSettings, type SoundMode, type TaskNotifySettings, type ToastPosition } from './settings.ts'
-import { requestBrowserNotificationPermission } from './notify.ts'
+import type { SettingsCardKey, TaskNotifyTranslate } from './locales.ts'
+import {
+  exportSettingsJson,
+  getSettings,
+  importSettingsJson,
+  isQuietTime,
+  isSafeSoundUrl,
+  resetSettings,
+  setSetting,
+  subscribeSettings,
+  type FocusPolicy,
+  type SettingsImportErrorCode,
+  type SoundMode,
+  type TaskNotifySettings,
+  type ToastPosition,
+} from './settings.ts'
+import {
+  previewNotification,
+  previewSound,
+  requestBrowserNotificationPermission,
+  resolveNotification,
+} from './notify.ts'
+import styles from './TaskNotifySettingsCard.module.css'
 
 export type { TaskNotifySettings }
 
@@ -28,25 +42,39 @@ interface RowSpec {
   key: BooleanSettingKey
   label: SettingsCardKey
   hint: SettingsCardKey
+  sub?: boolean
 }
 
-/** The boolean settings rendered as checkbox rows, in display order. */
-type BooleanSettingKey = 'enabled' | 'turn' | 'job' | 'allSessions' | 'review' | 'failure' | 'browser'
+type BooleanSettingKey =
+  | 'enabled'
+  | 'turn'
+  | 'job'
+  | 'allSessions'
+  | 'review'
+  | 'failure'
+  | 'ignoreSubagents'
+  | 'browser'
+  | 'titleBadge'
 
-const ROWS: RowSpec[] = [
-  { key: 'enabled', label: 'settings.enabled', hint: 'settings.enabledHint' },
+const EVENT_ROWS: readonly RowSpec[] = [
   { key: 'turn', label: 'settings.turn', hint: 'settings.turnHint' },
   { key: 'job', label: 'settings.job', hint: 'settings.jobHint' },
-  { key: 'allSessions', label: 'settings.allSessions', hint: 'settings.allSessionsHint' },
+  { key: 'allSessions', label: 'settings.allSessions', hint: 'settings.allSessionsHint', sub: true },
   { key: 'review', label: 'settings.review', hint: 'settings.reviewHint' },
   { key: 'failure', label: 'settings.failure', hint: 'settings.failureHint' },
+  { key: 'ignoreSubagents', label: 'settings.ignoreSubagents', hint: 'settings.ignoreSubagentsHint' },
+]
+
+const CHANNEL_ROWS: readonly RowSpec[] = [
   { key: 'browser', label: 'settings.browser', hint: 'settings.browserHint' },
+  { key: 'titleBadge', label: 'settings.titleBadge', hint: 'settings.titleBadgeHint' },
 ]
 
 const SOUND_OPTIONS: ReadonlyArray<{ value: SoundMode; label: SettingsCardKey }> = [
   { value: 'off', label: 'settings.soundOff' },
   { value: 'single', label: 'settings.soundSingle' },
   { value: 'double', label: 'settings.soundDouble' },
+  { value: 'chime', label: 'settings.soundChime' },
   { value: 'custom', label: 'settings.soundCustom' },
 ]
 
@@ -57,275 +85,637 @@ const POSITION_OPTIONS: ReadonlyArray<{ value: ToastPosition; label: SettingsCar
   { value: 'top-left', label: 'settings.toastTopLeft' },
 ]
 
+const FOCUS_OPTIONS: ReadonlyArray<{ value: FocusPolicy; label: SettingsCardKey }> = [
+  { value: 'always', label: 'settings.focusAlways' },
+  { value: 'background-session', label: 'settings.focusBackgroundSession' },
+  { value: 'unfocused', label: 'settings.focusUnfocused' },
+]
+
+const PLACEHOLDERS = ['{title}', '{session}', '{kind}'] as const
+
 const MIN_SECONDS = 3
 const MAX_SECONDS = 15
+const MAX_RECENT_SESSION_CHIPS = 8
 
-/** Clamp a typed duration; out-of-range or junk input falls back to the default 5. */
 function clampSeconds(raw: string): number {
   const value = Number(raw)
   if (raw === '' || !Number.isFinite(value)) return 5
   return Math.min(MAX_SECONDS, Math.max(MIN_SECONDS, Math.round(value)))
 }
 
-/** One labelled field block: label, optional hint, then the control(s). */
-function Field(props: { label: string; hint?: string; children: ReactNode }) {
+function readPermission(): NotificationPermission | 'unsupported' {
+  if (typeof Notification === 'undefined') return 'unsupported'
+  return Notification.permission
+}
+
+function importErrorKey(code: SettingsImportErrorCode): SettingsCardKey {
+  switch (code) {
+    case 'empty-file': return 'settings.errEmptyFile'
+    case 'too-large': return 'settings.errTooLarge'
+    case 'invalid-json': return 'settings.errInvalidJson'
+    case 'invalid-data': return 'settings.errInvalidData'
+    case 'invalid-format': return 'settings.errInvalidFormat'
+    case 'unsupported-version': return 'settings.errUnsupportedVersion'
+    case 'missing-settings': return 'settings.errMissingSettings'
+  }
+}
+
+function Card(props: { title: string; right?: ReactNode; disabled?: boolean; children: ReactNode }) {
   return (
-    <div style={styles.field}>
-      <span style={styles.label}>{props.label}</span>
-      {props.hint !== undefined ? <span style={styles.hint}>{props.hint}</span> : null}
-      {props.children}
+    <div className={styles.card} data-disabled={props.disabled ? 'true' : undefined}>
+      <div className={styles.cardHead}>
+        <h3 className={styles.cardTitle}>{props.title}</h3>
+        {props.right ?? null}
+      </div>
+      <div className={styles.cardBody}>{props.children}</div>
     </div>
   )
 }
 
-/**
- * Render the task-notify settings page.
- * @param props - locale copy injected by the slot renderer.
- * @returns the settings page body.
- */
-export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
-  const { t } = props
-  const settings = useSyncExternalStore(subscribeSettings, getSettings)
-  // Draft for the muted-sessions textarea: the store keeps the filtered id
-  // list, but the text box must preserve what the user is mid-typing
-  // (trailing newlines included) or adding a second line would be impossible.
-  const [mutedDraft, setMutedDraft] = useState(() => getSettings().mutedSessions.join('\n'))
+function SwitchRow(props: {
+  settingKey: BooleanSettingKey | 'quietEnabled'
+  label: string
+  hint: string
+  checked: boolean
+  sub?: boolean
+  onToggle: (next: boolean) => void
+}) {
   return (
-    <section style={styles.page} aria-label={t('settings.title')}>
-      <div style={styles.title}>{t('settings.title')}</div>
-      <div style={styles.desc}>{t('settings.description')}</div>
-      {ROWS.map((row) => (
-        <label key={row.key} style={styles.row}>
-          <input
-            type="checkbox"
-            style={styles.checkbox}
-            checked={settings[row.key]}
-            onChange={(event) => {
-              const on = event.target.checked
-              setSetting(row.key, on)
-              if (row.key === 'browser' && on) void requestBrowserNotificationPermission()
-            }}
-          />
-          <span style={styles.rowText}>
-            <span style={styles.label}>{t(row.label)}</span>
-            <span style={styles.hint}>{t(row.hint)}</span>
-          </span>
-        </label>
-      ))}
-
-      <Field label={t('settings.soundMode')} hint={t('settings.soundModeHint')}>
-        <select
-          style={styles.input}
-          value={settings.soundMode}
-          onChange={(event) => setSetting('soundMode', event.target.value as SoundMode)}
-        >
-          {SOUND_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>{t(option.label)}</option>
-          ))}
-        </select>
-        {settings.soundMode === 'custom' ? (
-          <Field label={t('settings.soundUrl')} hint={t('settings.soundUrlHint')}>
-            <input
-              type="url"
-              style={styles.input}
-              value={settings.soundUrl}
-              placeholder="https://example.com/ding.mp3"
-              onChange={(event) => setSetting('soundUrl', event.target.value)}
-            />
-          </Field>
-        ) : null}
-        {settings.soundMode !== 'off' ? (
-          <Field label={`${t('settings.volume')} ${Math.round(settings.volume * 100)}%`}>
-            <input
-              type="range"
-              style={styles.range}
-              min={0}
-              max={1}
-              step={0.05}
-              value={settings.volume}
-              onChange={(event) => setSetting('volume', Number(event.target.value))}
-            />
-          </Field>
-        ) : null}
-      </Field>
-
-      <Field label={t('settings.toastPosition')} hint={t('settings.toastPositionHint')}>
-        <select
-          style={styles.input}
-          value={settings.toastPosition}
-          onChange={(event) => setSetting('toastPosition', event.target.value as ToastPosition)}
-        >
-          {POSITION_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>{t(option.label)}</option>
-          ))}
-        </select>
-      </Field>
-
-      <Field label={t('settings.toastSeconds')} hint={t('settings.toastSecondsHint')}>
-        <input
-          type="number"
-          style={styles.input}
-          min={MIN_SECONDS}
-          max={MAX_SECONDS}
-          step={1}
-          value={settings.toastSeconds}
-          onChange={(event) => {
-            // Commit only in-range values while typing so an intermediate
-            // digit does not snap the field; the blur handler clamps the rest.
-            const value = Number(event.target.value)
-            if (event.target.value !== '' && value >= MIN_SECONDS && value <= MAX_SECONDS) {
-              setSetting('toastSeconds', Math.round(value))
-            }
-          }}
-          onBlur={(event) => setSetting('toastSeconds', clampSeconds(event.target.value))}
-        />
-      </Field>
-
-      <Field label={t('settings.templateTitle')} hint={t('settings.templateHint')}>
-        <input
-          type="text"
-          style={styles.input}
-          value={settings.templateTitle}
-          onChange={(event) => setSetting('templateTitle', event.target.value)}
-        />
-      </Field>
-
-      {/* Its own field rather than a second box under the title label: a
-          placeholder is not an accessible name. */}
-      <Field label={t('settings.templateBody')}>
-        <input
-          type="text"
-          style={styles.input}
-          value={settings.templateBody}
-          onChange={(event) => setSetting('templateBody', event.target.value)}
-        />
-      </Field>
-
-      <label style={styles.row}>
-        <input
-          type="checkbox"
-          style={styles.checkbox}
-          checked={settings.quietEnabled}
-          onChange={(event) => setSetting('quietEnabled', event.target.checked)}
-        />
-        <span style={styles.rowText}>
-          <span style={styles.label}>{t('settings.quietEnabled')}</span>
-          <span style={styles.hint}>{t('settings.quietEnabledHint')}</span>
-        </span>
-      </label>
-      {settings.quietEnabled ? (
-        <div style={styles.inlineFields}>
-          <label style={styles.inlineField}>
-            <span style={styles.hint}>{t('settings.quietFrom')}</span>
-            <input
-              type="time"
-              style={styles.input}
-              value={settings.quietFrom}
-              onChange={(event) => setSetting('quietFrom', event.target.value)}
-            />
-          </label>
-          <label style={styles.inlineField}>
-            <span style={styles.hint}>{t('settings.quietTo')}</span>
-            <input
-              type="time"
-              style={styles.input}
-              value={settings.quietTo}
-              onChange={(event) => setSetting('quietTo', event.target.value)}
-            />
-          </label>
-        </div>
-      ) : null}
-
-      <Field label={t('settings.mutedSessions')} hint={t('settings.mutedSessionsHint')}>
-        <textarea
-          style={styles.input}
-          rows={3}
-          value={mutedDraft}
-          onChange={(event) => {
-            setMutedDraft(event.target.value)
-            setSetting(
-              'mutedSessions',
-              event.target.value.split('\n').map((line) => line.trim()).filter((line) => line !== ''),
-            )
-          }}
-        />
-      </Field>
-    </section>
+    <label className={`${styles.row} ${styles.toggleRow}${props.sub ? ` ${styles.subRow}` : ''}`}>
+      <span className={styles.rowText}>
+        <span className={styles.label}>{props.label}</span>
+        <span className={styles.hint}>{props.hint}</span>
+      </span>
+      <input
+        type="checkbox"
+        data-setting={props.settingKey}
+        className={styles.switch}
+        checked={props.checked}
+        onChange={(event) => props.onToggle(event.target.checked)}
+      />
+    </label>
   )
 }
 
-const styles: Record<string, CSSProperties> = {
-  page: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '10px',
-    minWidth: 0,
-    maxWidth: '560px',
-  },
-  title: {
-    fontSize: '14px',
-    fontWeight: 600,
-    color: 'var(--dsw-alias-label-primary)',
-  },
-  desc: {
-    fontSize: '12px',
-    color: 'var(--dsw-alias-label-secondary)',
-  },
-  row: {
-    display: 'flex',
-    alignItems: 'flex-start',
-    gap: '8px',
-    cursor: 'pointer',
-    minWidth: 0,
-  },
-  checkbox: {
-    marginTop: '2px',
-    flexShrink: 0,
-  },
-  rowText: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
-    minWidth: 0,
-  },
-  field: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '4px',
-    minWidth: 0,
-  },
-  label: {
-    fontSize: '13px',
-    fontWeight: 500,
-    color: 'var(--dsw-alias-label-primary)',
-  },
-  hint: {
-    fontSize: '12px',
-    color: 'var(--dsw-alias-label-secondary)',
-  },
-  input: {
-    boxSizing: 'border-box',
-    width: '100%',
-    maxWidth: '280px',
-    padding: '5px 8px',
-    fontSize: '13px',
-    color: 'var(--dsw-alias-label-primary, #e6edf3)',
-    background: 'var(--dsw-alias-bg-overlay, #161b22)',
-    border: '1px solid var(--dsw-alias-border-l2, #30363d)',
-    borderRadius: '8px',
-  },
-  range: {
-    width: '200px',
-    accentColor: 'var(--dsw-alias-label-primary, #e6edf3)',
-  },
-  inlineFields: {
-    display: 'flex',
-    gap: '12px',
-    paddingLeft: '24px',
-  },
-  inlineField: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
-  },
+export interface RecentSessionItem {
+  id: string
+  title: string
+}
+
+function sameRecentSessions(left: readonly RecentSessionItem[], right: readonly RecentSessionItem[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    if (left[i]!.id !== right[i]!.id || left[i]!.title !== right[i]!.title) return false
+  }
+  return true
+}
+
+function selectRecentSessions(list: {
+  ids: readonly string[]
+  byId: Record<string, { id: string; displayTitle: string; origin?: string }>
+}): RecentSessionItem[] {
+  const out: RecentSessionItem[] = []
+  for (const id of list.ids) {
+    const row = list.byId[id]
+    if (row === undefined || row.origin === 'subagent') continue
+    out.push({ id: row.id, title: row.displayTitle || row.id })
+    if (out.length >= MAX_RECENT_SESSION_CHIPS) break
+  }
+  return out
+}
+
+/**
+ * Render the task-notify settings page.
+ * @param props - runtime hooks and locale copy injected by the slot renderer.
+ * @returns the settings page body.
+ */
+export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
+  const t = props.t as TaskNotifyTranslate
+  const settings = useSyncExternalStore(subscribeSettings, getSettings)
+  // DSH runtime supplies `useSessions` consistently; unit tests without the
+  // full DSH provider omit it. The presence check stays invariant per mount.
+  const recentSessions: RecentSessionItem[] = typeof props.useSessions === 'function'
+    ? props.useSessions(selectRecentSessions, sameRecentSessions)
+    : []
+
+  const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>(readPermission)
+  const [mutedDraft, setMutedDraft] = useState(() => getSettings().mutedSessions.join('\n'))
+  const [activeTemplateTarget, setActiveTemplateTarget] = useState<'title' | 'body'>('body')
+  const [configFeedback, setConfigFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
+  const importInputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    // Keep textarea draft aligned when `mutedSessions` changes externally
+    // (via session chips, import, reset, or cross-tab sync), while preserving
+    // trailing newlines mid-typing when the normalized ID lists still match.
+    const draftIds = mutedDraft.split('\n').map((line) => line.trim()).filter((line) => line !== '')
+    const same =
+      draftIds.length === settings.mutedSessions.length &&
+      draftIds.every((id, index) => id === settings.mutedSessions[index])
+    if (!same) {
+      setMutedDraft(settings.mutedSessions.join('\n'))
+    }
+  }, [settings.mutedSessions])
+
+  const quietActive = isQuietTime(settings)
+  const statusPill = !settings.enabled
+    ? { tone: 'muted' as const, label: t('settings.statusPaused') }
+    : quietActive
+      ? { tone: 'warn' as const, label: t('settings.statusQuietNow') }
+      : { tone: 'ok' as const, label: t('settings.statusActive') }
+
+  const permPill = permission === 'granted'
+    ? { tone: 'ok' as const, label: t('settings.permGranted') }
+    : permission === 'denied'
+      ? { tone: 'error' as const, label: t('settings.permDenied') }
+      : permission === 'default'
+        ? { tone: 'warn' as const, label: t('settings.permDefault') }
+        : { tone: 'muted' as const, label: t('settings.permUnsupported') }
+
+  const preview = resolveNotification(
+    { kind: 'turn', sessionId: 'sess-demo', title: t('settings.previewSampleTitle') },
+    { templateTitle: settings.templateTitle, templateBody: settings.templateBody },
+    t,
+  )
+
+  const requestPermission = async (): Promise<void> => {
+    const next = await requestBrowserNotificationPermission()
+    setPermission(next)
+  }
+
+  const toggleMutedSession = (id: string): void => {
+    const exists = settings.mutedSessions.includes(id)
+    const next = exists
+      ? settings.mutedSessions.filter((item) => item !== id)
+      : [...settings.mutedSessions, id]
+    setSetting('mutedSessions', next)
+    setMutedDraft(next.join('\n'))
+  }
+
+  const insertPlaceholder = (token: string): void => {
+    if (activeTemplateTarget === 'title') {
+      setSetting('templateTitle', `${settings.templateTitle}${token}`)
+    } else {
+      setSetting('templateBody', `${settings.templateBody}${token}`)
+    }
+  }
+
+  const handleExport = (): void => {
+    const json = exportSettingsJson()
+    const hasBlob = typeof Blob === 'function' && typeof URL?.createObjectURL === 'function'
+    const url = hasBlob
+      ? URL.createObjectURL(new Blob([json], { type: 'application/json;charset=utf-8' }))
+      : `data:application/json;charset=utf-8,${encodeURIComponent(json)}`
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'dsh-task-notify-settings.json'
+    link.style.display = 'none'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    if (url.startsWith('blob:')) {
+      window.setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url)
+        } catch {
+          // ignore
+        }
+      }, 1500)
+    }
+    setConfigFeedback({ tone: 'ok', text: t('settings.statusExported') })
+  }
+
+  const handleImportFile = async (event: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const input = event.target
+    const file = input.files?.[0]
+    try {
+      input.value = ''
+    } catch {
+      // ignore in mocked inputs
+    }
+    if (file === undefined) return
+    const rawText = typeof file.text === 'function'
+      ? await file.text()
+      : await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+          reader.onerror = () => reject(reader.error ?? new Error('Read failed'))
+          reader.readAsText(file)
+        })
+    const result = importSettingsJson(rawText)
+    if (result.ok) {
+      setMutedDraft(result.settings.mutedSessions.join('\n'))
+      setConfigFeedback({ tone: 'ok', text: t('settings.statusImported') })
+    } else {
+      setConfigFeedback({
+        tone: 'error',
+        text: `${t('settings.statusImportError')}: ${t(importErrorKey(result.code))}`,
+      })
+    }
+  }
+
+  const handleReset = (): void => {
+    resetSettings()
+    setMutedDraft('')
+    setConfigFeedback({ tone: 'ok', text: t('settings.statusReset') })
+  }
+
+  const urlUnsafe = settings.soundMode === 'custom' && !isSafeSoundUrl(settings.soundUrl)
+
+  return (
+    <section className={styles.page} aria-label={t('settings.title')}>
+      <div className={styles.header}>
+        <div className={styles.headerText}>
+          <div className={styles.title}>{t('settings.title')}</div>
+          <div className={styles.desc}>{t('settings.description')}</div>
+        </div>
+        <div className={styles.headerActions}>
+          <span className={styles.pill} data-tone={statusPill.tone} data-testid="tn-status-pill">
+            <span className={styles.pillDot} />
+            {statusPill.label}
+          </span>
+          <span className={styles.pill} data-tone={permPill.tone} data-testid="tn-perm-pill">
+            <span className={styles.pillDot} />
+            {permPill.label}
+            {permission === 'default' ? (
+              <button
+                type="button"
+                className={styles.pillAction}
+                data-action="request-permission"
+                onClick={() => { void requestPermission() }}
+              >
+                {t('settings.permRequest')}
+              </button>
+            ) : null}
+          </span>
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnPrimary}`}
+            data-action="test-notify"
+            onClick={() => {
+              previewNotification({
+                browser: settings.browser,
+                sound: settings.soundMode,
+                soundUrl: settings.soundUrl,
+                volume: settings.volume,
+                toastPosition: settings.toastPosition,
+                toastSeconds: settings.toastSeconds,
+                templateTitle: settings.templateTitle,
+                templateBody: settings.templateBody,
+              }, t)
+            }}
+          >
+            {t('settings.testNotify')}
+          </button>
+        </div>
+      </div>
+
+      <div className={styles.card}>
+        <div className={styles.cardBody}>
+          <SwitchRow
+            settingKey="enabled"
+            label={t('settings.enabled')}
+            hint={t('settings.enabledHint')}
+            checked={settings.enabled}
+            onToggle={(on) => setSetting('enabled', on)}
+          />
+        </div>
+      </div>
+
+      <Card title={t('settings.group.events')} disabled={!settings.enabled}>
+        {EVENT_ROWS.map((row) => (
+          <SwitchRow
+            key={row.key}
+            settingKey={row.key}
+            label={t(row.label)}
+            hint={t(row.hint)}
+            checked={settings[row.key]}
+            sub={row.sub}
+            onToggle={(on) => setSetting(row.key, on)}
+          />
+        ))}
+      </Card>
+
+      <Card title={t('settings.group.channels')} disabled={!settings.enabled}>
+        {CHANNEL_ROWS.map((row) => (
+          <SwitchRow
+            key={row.key}
+            settingKey={row.key}
+            label={t(row.label)}
+            hint={t(row.hint)}
+            checked={settings[row.key]}
+            onToggle={(on) => {
+              setSetting(row.key, on)
+              if (row.key === 'browser' && on) void requestPermission()
+            }}
+          />
+        ))}
+
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <span className={styles.label}>{t('settings.focusPolicy')}</span>
+              <span className={styles.hint}>{t('settings.focusPolicyHint')}</span>
+            </span>
+          </div>
+          <div className={styles.segmented} role="group" aria-label={t('settings.focusPolicy')}>
+            {FOCUS_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={styles.segBtn}
+                data-focus-policy={option.value}
+                aria-pressed={settings.focusPolicy === option.value}
+                onClick={() => setSetting('focusPolicy', option.value)}
+              >
+                {t(option.label)}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <span className={styles.label}>{t('settings.soundMode')}</span>
+              <span className={styles.hint}>{t('settings.soundModeHint')}</span>
+            </span>
+            <div className={styles.controlsInline}>
+              <select
+                data-setting="soundMode"
+                className={styles.select}
+                value={settings.soundMode}
+                onChange={(event) => setSetting('soundMode', event.target.value as SoundMode)}
+              >
+                {SOUND_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>{t(option.label)}</option>
+                ))}
+              </select>
+              {settings.soundMode !== 'off' ? (
+                <button
+                  type="button"
+                  className={styles.btn}
+                  data-action="preview-sound"
+                  onClick={() => previewSound(settings.soundMode, settings.volume, settings.soundUrl)}
+                >
+                  {t('settings.previewSound')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {settings.soundMode === 'custom' ? (
+            <div className={styles.rowText}>
+              <label className={styles.label} htmlFor="tn-sound-url">{t('settings.soundUrl')}</label>
+              <span className={styles.hint}>{t('settings.soundUrlHint')}</span>
+              <input
+                id="tn-sound-url"
+                type="url"
+                data-setting="soundUrl"
+                className={styles.input}
+                value={settings.soundUrl}
+                placeholder="https://example.com/ding.mp3"
+                onChange={(event) => setSetting('soundUrl', event.target.value)}
+              />
+              {urlUnsafe ? <span className={styles.warnHint}>{t('settings.soundUrlUnsafe')}</span> : null}
+            </div>
+          ) : null}
+
+          {settings.soundMode !== 'off' ? (
+            <div className={styles.fieldTop}>
+              <label className={`${styles.label} ${styles.mono}`} htmlFor="tn-volume">
+                {`${t('settings.volume')} ${Math.round(settings.volume * 100)}%`}
+              </label>
+              <input
+                id="tn-volume"
+                type="range"
+                data-setting="volume"
+                className={styles.range}
+                min={0}
+                max={1}
+                step={0.05}
+                value={settings.volume}
+                onChange={(event) => setSetting('volume', Number(event.target.value))}
+              />
+            </div>
+          ) : null}
+        </div>
+      </Card>
+
+      <Card title={t('settings.group.appearance')} disabled={!settings.enabled}>
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <span className={styles.label}>{t('settings.toastPosition')}</span>
+              <span className={styles.hint}>{t('settings.toastPositionHint')}</span>
+            </span>
+            <select
+              data-setting="toastPosition"
+              className={styles.select}
+              value={settings.toastPosition}
+              onChange={(event) => setSetting('toastPosition', event.target.value as ToastPosition)}
+            >
+              {POSITION_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>{t(option.label)}</option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <span className={styles.label}>{t('settings.toastSeconds')}</span>
+              <span className={styles.hint}>{t('settings.toastSecondsHint')}</span>
+            </span>
+            <input
+              type="number"
+              data-setting="toastSeconds"
+              className={`${styles.input} ${styles.numberInput}`}
+              min={MIN_SECONDS}
+              max={MAX_SECONDS}
+              step={1}
+              value={settings.toastSeconds}
+              onChange={(event) => {
+                // Commit only in-range values while typing so an intermediate
+                // digit does not snap the field; the blur handler clamps the rest.
+                const value = Number(event.target.value)
+                if (event.target.value !== '' && value >= MIN_SECONDS && value <= MAX_SECONDS) {
+                  setSetting('toastSeconds', Math.round(value))
+                }
+              }}
+              onBlur={(event) => setSetting('toastSeconds', clampSeconds(event.target.value))}
+            />
+          </div>
+        </div>
+
+        <div className={styles.fieldBlock}>
+          <label className={styles.label} htmlFor="tn-tpl-title">{t('settings.templateTitle')}</label>
+          <span className={styles.hint}>{t('settings.templateHint')}</span>
+          <input
+            id="tn-tpl-title"
+            type="text"
+            data-setting="templateTitle"
+            className={styles.input}
+            value={settings.templateTitle}
+            onFocus={() => setActiveTemplateTarget('title')}
+            onChange={(event) => setSetting('templateTitle', event.target.value)}
+          />
+          <label className={styles.label} htmlFor="tn-tpl-body">{t('settings.templateBody')}</label>
+          <input
+            id="tn-tpl-body"
+            type="text"
+            data-setting="templateBody"
+            className={styles.input}
+            value={settings.templateBody}
+            onFocus={() => setActiveTemplateTarget('body')}
+            onChange={(event) => setSetting('templateBody', event.target.value)}
+          />
+          <div className={styles.chips}>
+            <span className={styles.hint}>{t('settings.placeholderInsert')}</span>
+            {PLACEHOLDERS.map((token) => (
+              <button
+                key={token}
+                type="button"
+                className={styles.chipBtn}
+                data-placeholder={token}
+                onClick={() => insertPlaceholder(token)}
+              >
+                {token}
+              </button>
+            ))}
+          </div>
+          <span className={styles.hint}>{t('settings.toastPreview')}</span>
+          <div className={styles.previewBox} data-testid="tn-template-preview">
+            <div className={styles.rowText}>
+              <div className={styles.previewTitle}>{preview.title}</div>
+              <div className={styles.previewBody}>{preview.body}</div>
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      <Card title={t('settings.group.quiet')} disabled={!settings.enabled}>
+        <SwitchRow
+          settingKey="quietEnabled"
+          label={t('settings.quietEnabled')}
+          hint={t('settings.quietEnabledHint')}
+          checked={settings.quietEnabled}
+          onToggle={(on) => setSetting('quietEnabled', on)}
+        />
+        {settings.quietEnabled ? (
+          <div className={`${styles.fieldBlock} ${styles.subRow}`}>
+            <div className={styles.inlineFields}>
+              <label className={styles.inlineField}>
+                <span className={styles.hint}>{t('settings.quietFrom')}</span>
+                <input
+                  type="time"
+                  data-setting="quietFrom"
+                  className={styles.timeInput}
+                  value={settings.quietFrom}
+                  onChange={(event) => setSetting('quietFrom', event.target.value)}
+                />
+              </label>
+              <label className={styles.inlineField}>
+                <span className={styles.hint}>{t('settings.quietTo')}</span>
+                <input
+                  type="time"
+                  data-setting="quietTo"
+                  className={styles.timeInput}
+                  value={settings.quietTo}
+                  onChange={(event) => setSetting('quietTo', event.target.value)}
+                />
+              </label>
+            </div>
+          </div>
+        ) : null}
+
+        {recentSessions.length > 0 ? (
+          <div className={styles.fieldBlock}>
+            <span className={styles.label}>{t('settings.recentSessions')}</span>
+            <span className={styles.hint}>{t('settings.recentSessionsHint')}</span>
+            <div className={styles.chips}>
+              {recentSessions.map((row) => {
+                const muted = settings.mutedSessions.includes(row.id)
+                return (
+                  <button
+                    key={row.id}
+                    type="button"
+                    className={styles.chipBtn}
+                    data-session-chip={row.id}
+                    data-muted={muted ? 'true' : 'false'}
+                    onClick={() => toggleMutedSession(row.id)}
+                  >
+                    <span className={styles.chipLabel}>{row.title}</span>
+                    <span>{muted ? t('settings.sessionMuted') : t('settings.sessionActive')}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        <div className={styles.fieldBlock}>
+          <label className={styles.label} htmlFor="tn-muted-sessions">{t('settings.mutedSessions')}</label>
+          <span className={styles.hint}>{t('settings.mutedSessionsHint')}</span>
+          <textarea
+            id="tn-muted-sessions"
+            data-setting="mutedSessions"
+            className={styles.textarea}
+            rows={3}
+            value={mutedDraft}
+            onChange={(event) => {
+              setMutedDraft(event.target.value)
+              setSetting(
+                'mutedSessions',
+                event.target.value.split('\n').map((line) => line.trim()).filter((line) => line !== ''),
+              )
+            }}
+          />
+        </div>
+      </Card>
+
+      <Card title={t('settings.group.config')}>
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.hint}>{t('settings.configHint')}</span>
+            <div className={styles.controlsInline}>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                data-testid="tn-import-input"
+                style={{ display: 'none' }}
+                onChange={(event) => { void handleImportFile(event) }}
+              />
+              <button type="button" className={styles.btn} data-action="export" onClick={handleExport}>
+                {t('settings.export')}
+              </button>
+              <button
+                type="button"
+                className={styles.btn}
+                data-action="import"
+                onClick={() => { importInputRef.current?.click() }}
+              >
+                {t('settings.import')}
+              </button>
+              <button type="button" className={styles.btn} data-action="reset" onClick={handleReset}>
+                {t('settings.reset')}
+              </button>
+            </div>
+          </div>
+          {configFeedback !== null ? (
+            <div
+              className={styles.statusText}
+              data-tone={configFeedback.tone}
+              role={configFeedback.tone === 'error' ? 'alert' : 'status'}
+              data-testid="tn-config-feedback"
+            >
+              {configFeedback.text}
+            </div>
+          ) : null}
+        </div>
+      </Card>
+    </section>
+  )
 }

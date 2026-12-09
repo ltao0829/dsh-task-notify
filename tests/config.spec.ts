@@ -33,7 +33,10 @@ describe('task-notify settings store', () => {
       allSessions: false,
       review: true,
       failure: true,
+      ignoreSubagents: true,
       browser: true,
+      titleBadge: true,
+      focusPolicy: 'always',
       soundMode: 'off',
       soundUrl: '',
       volume: 1,
@@ -49,9 +52,21 @@ describe('task-notify settings store', () => {
   })
 
   it('merges persisted v3 values over defaults', async () => {
-    globalThis.localStorage!.setItem('dsh.taskNotify.v3', JSON.stringify({ soundMode: 'single', enabled: false }))
+    globalThis.localStorage!.setItem('dsh.taskNotify.v3', JSON.stringify({
+      soundMode: 'chime',
+      enabled: false,
+      focusPolicy: 'background-session',
+      ignoreSubagents: false,
+    }))
     const { getSettings } = await import('../src/client/settings.ts')
-    expect(getSettings()).toMatchObject({ enabled: false, soundMode: 'single', turn: true, volume: 1 })
+    expect(getSettings()).toMatchObject({
+      enabled: false,
+      soundMode: 'chime',
+      focusPolicy: 'background-session',
+      ignoreSubagents: false,
+      turn: true,
+      volume: 1,
+    })
   })
 
   it('migrates the v2 record: toggles kept, the sound boolean becomes its mode, v2 key retired', async () => {
@@ -82,6 +97,91 @@ describe('task-notify settings store', () => {
     expect(listener).toHaveBeenCalledTimes(1)
   })
 
+  it('applies atomic patches via setSettings and resets defaults via resetSettings', async () => {
+    const { getSettings, resetSettings, setSettings, subscribeSettings } = await import('../src/client/settings.ts')
+    const listener = vi.fn()
+    subscribeSettings(listener)
+    setSettings({ enabled: false, soundMode: 'chime', toastSeconds: 99, mutedSessions: ['  s1 ', '', 's1', 's2'] })
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(getSettings()).toMatchObject({
+      enabled: false,
+      soundMode: 'chime',
+      toastSeconds: 15,
+      mutedSessions: ['s1', 's2'],
+    })
+    resetSettings()
+    expect(listener).toHaveBeenCalledTimes(2)
+    expect(getSettings()).toMatchObject({ enabled: true, soundMode: 'off', toastSeconds: 5, mutedSessions: [] })
+  })
+
+  it('exports and imports JSON settings envelopes with strict validation', async () => {
+    const {
+      SETTINGS_EXPORT_FORMAT,
+      SETTINGS_IMPORT_MAX_BYTES,
+      exportSettingsJson,
+      getSettings,
+      importSettingsJson,
+      setSettings,
+    } = await import('../src/client/settings.ts')
+
+    setSettings({ soundMode: 'chime', focusPolicy: 'unfocused', titleBadge: false, mutedSessions: ['a', 'b'] })
+    const exported = exportSettingsJson()
+    expect(exported.endsWith('\n')).toBe(true)
+    const envelope = JSON.parse(exported) as { format: string; schemaVersion: number; settings: Record<string, unknown> }
+    expect(envelope.format).toBe(SETTINGS_EXPORT_FORMAT)
+    expect(envelope.schemaVersion).toBe(1)
+
+    setSettings({ soundMode: 'off', focusPolicy: 'always', titleBadge: true, mutedSessions: [] })
+    const imported = importSettingsJson(exported)
+    expect(imported.ok).toBe(true)
+    expect(getSettings()).toMatchObject({ soundMode: 'chime', focusPolicy: 'unfocused', titleBadge: false, mutedSessions: ['a', 'b'] })
+
+    expect(importSettingsJson('   ')).toEqual({ ok: false, code: 'empty-file' })
+    expect(importSettingsJson('x'.repeat(SETTINGS_IMPORT_MAX_BYTES + 1))).toEqual({ ok: false, code: 'too-large' })
+    expect(importSettingsJson('{bad')).toEqual({ ok: false, code: 'invalid-json' })
+    expect(importSettingsJson('[]')).toEqual({ ok: false, code: 'invalid-data' })
+    expect(importSettingsJson(JSON.stringify({ format: 'other', schemaVersion: 1, settings: {} }))).toEqual({ ok: false, code: 'invalid-format' })
+    expect(importSettingsJson(JSON.stringify({ format: SETTINGS_EXPORT_FORMAT, schemaVersion: 99, settings: {} }))).toEqual({ ok: false, code: 'unsupported-version' })
+    expect(importSettingsJson(JSON.stringify({ format: SETTINGS_EXPORT_FORMAT, schemaVersion: 1, settings: null }))).toEqual({ ok: false, code: 'missing-settings' })
+  })
+
+  it('validates sound URLs against unsafe schemes and control characters', async () => {
+    const { isSafeSoundUrl } = await import('../src/client/settings.ts')
+    expect(isSafeSoundUrl('')).toBe(true)
+    expect(isSafeSoundUrl('   ')).toBe(true)
+    expect(isSafeSoundUrl('a.mp3')).toBe(true)
+    expect(isSafeSoundUrl('/assets/ding.wav')).toBe(true)
+    expect(isSafeSoundUrl('./ding.ogg')).toBe(true)
+    expect(isSafeSoundUrl('https://example.com/ding.mp3')).toBe(true)
+    expect(isSafeSoundUrl('http://localhost:8080/ding.mp3')).toBe(true)
+    expect(isSafeSoundUrl('blob:https://example.com/1234')).toBe(true)
+    expect(isSafeSoundUrl('data:audio/mpeg;base64,AAA=')).toBe(true)
+
+    expect(isSafeSoundUrl('javascript:alert(1)')).toBe(false)
+    expect(isSafeSoundUrl('data:text/html,<script>alert(1)</script>')).toBe(false)
+    expect(isSafeSoundUrl('file:///etc/passwd')).toBe(false)
+    expect(isSafeSoundUrl('//evil.example/a.mp3')).toBe(false)
+    expect(isSafeSoundUrl('https://example.com/\nboom.mp3')).toBe(false)
+  })
+
+  it('syncs settings across tabs on storage events', async () => {
+    const listeners: Array<(e: StorageEvent) => void> = []
+    vi.stubGlobal('window', {
+      addEventListener: (_type: string, cb: (e: StorageEvent) => void) => listeners.push(cb),
+    })
+    const { getSettings, subscribeSettings } = await import('../src/client/settings.ts')
+    const sub = vi.fn()
+    subscribeSettings(sub)
+    globalThis.localStorage!.setItem('dsh.taskNotify.v3', JSON.stringify({ soundMode: 'single', titleBadge: false }))
+    for (const cb of listeners) {
+      cb({ key: 'unrelated' } as StorageEvent)
+      cb({ key: 'dsh.taskNotify.v3' } as StorageEvent)
+    }
+    expect(sub).toHaveBeenCalledTimes(1)
+    expect(getSettings()).toMatchObject({ soundMode: 'single', titleBadge: false })
+    vi.unstubAllGlobals()
+  })
+
   it('falls back to defaults on corrupt JSON', async () => {
     globalThis.localStorage!.setItem('dsh.taskNotify.v3', '{not-json')
     const { getSettings } = await import('../src/client/settings.ts')
@@ -99,8 +199,9 @@ describe('task-notify settings store', () => {
       toastSeconds: 99,
       volume: 5,
       soundMode: 'loud',
+      focusPolicy: 'never',
       toastPosition: 'center',
-      mutedSessions: 'nope',
+      mutedSessions: ['  s1 ', '', 42, 's1'],
       templateTitle: 42,
       quietFrom: 7,
     }))
@@ -109,8 +210,9 @@ describe('task-notify settings store', () => {
       toastSeconds: 15,
       volume: 1,
       soundMode: 'off',
+      focusPolicy: 'always',
       toastPosition: 'bottom-right',
-      mutedSessions: [],
+      mutedSessions: ['s1'],
       templateTitle: '',
       quietFrom: '22:00',
     })

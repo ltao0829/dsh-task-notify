@@ -31,9 +31,10 @@ Long-running agent tasks invert the normal attention model: instead of watching 
 - **Background job** — fires when a background command or subagent job settles (`completed`, `failed`, `killed`).
 - **Review needed** — fires when a running task waits for approval, plan review, or a question answer.
 - **Failure** — fires when an agent turn errors or a background job fails / is killed.
-- **Three channels** — OS-level browser notification, in-page toast, optional two-tone beep.
-- **Per-event config** — every trigger and channel can be toggled independently.
-- **Customizable** — title/body templates, sound style and volume, toast corner and duration, quiet hours, per-session mute.
+- **Three channels + title badge** — OS-level browser notification (focuses window on click), interactive in-page toast (severity accent, SVG icon, close button, hover-to-pause progress bar), optional Web Audio / custom sound, and a `(N)` window-title unread badge.
+- **Deep DSH 0.2 integration** — hydrates cleanly after `phase === 'ready'`, filters redundant child subagent alerts (`origin === 'subagent'`), coalesces trailing turn stops after `lastAgentError`, and tracks `retainedBy.mainView` + `completionUnread` for focus-aware suppression.
+- **Per-event config & Powertools-inspired UI** — grouped settings cards, live status/permission badges, one-click test reminder & sound preview, placeholder insertion with live toast preview, DSH live session mute chips, and JSON config export / import / reset.
+- **Customizable** — title/body templates, sound style (`none` / `single` / `double` / `chime` / `custom`) and volume, toast corner and duration, focus policy, quiet hours, per-session mute, cross-tab storage sync.
 
 ## Requirements
 
@@ -86,20 +87,24 @@ The settings page lives in the **Plugins** section of DSH's settings UI (the `se
 | Watch background jobs in every session | off | open a job stream for every session in the list instead of only the sessions active since this page loaded |
 | Review-needed reminder | on | a running task waits for approval / plan review / question |
 | Failure reminder | on | a turn errors or a job fails / is killed |
-| Browser notification | on | also send an OS-level notification (needs permission) |
+| Ignore child subagent sessions | on | skip redundant events from child sessions (`origin === 'subagent'`) |
+| Browser notification | on | also send an OS-level notification (needs permission; clicking focuses the window) |
+| Window title unread badge | on | prefix `document.title` with `(N)` when background sessions finish or await review |
 
-### Sound, toasts, and quiet hours
+### Sound, focus, toasts, and quiet hours
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| Sound | None | None / single tone / two-tone / custom audio |
-| Audio URL | empty | played when the mode is *custom audio*; an empty or unloadable URL falls back to the two-tone |
+| When to remind | Always | Always / Background or unfocused (`mainView`-aware) / Unfocused window only |
+| Sound | None | None / single tone / two-tone / chime triad / custom audio |
+| Audio URL | empty | played when the mode is *custom audio*; an empty, unsafe, or unloadable URL falls back to the two-tone |
 | Volume | 100% | applies to every sound style |
 | Toast position | Bottom right | any of the four screen corners |
-| Duration (seconds) | 5 | 3–15 seconds before a toast auto-dismisses |
+| Duration (seconds) | 5 | 3–15 seconds before a toast auto-dismisses (pauses on hover) |
 | Custom title / body template | empty | placeholders `{title}` (task title), `{session}` (session ID), `{kind}` (event type); empty uses the built-in localized copy |
 | Quiet hours | off | suppress every reminder inside a local-time window; windows may cross midnight (e.g. 22:00 → 08:00) |
-| Muted sessions | empty | one session ID per line; these sessions never trigger a reminder |
+| Muted sessions | empty | one session ID per line (or toggle via DSH live session chips); these sessions never trigger a reminder |
+| Config backup & reset | — | export or import a JSON settings file (`dsh-task-notify-settings`), or restore all defaults |
 
 The in-page toast has no switch — it is the always-available channel, and the fallback whenever a notification is denied or a beep is blocked. Template output is rendered as plain text, so a template cannot inject markup.
 
@@ -209,7 +214,7 @@ This section is the single source of truth for planned work; [`CHANGELOG.md`](./
 - [ ] Cross-platform notification backend
 - [x] Notification customization
 - [x] Test coverage measurement and a raise-only regression gate
-- [ ] Raise coverage of the watcher and the notification renderer
+- [x] Raise coverage of the watcher and the notification renderer
 
 ### Long term
 

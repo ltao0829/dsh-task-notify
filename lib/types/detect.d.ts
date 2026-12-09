@@ -8,11 +8,11 @@
  * unit-tests without a running Client.
  * @module @ltao0829/dsh-task-notify/detect
  */
-import type { JobsSnapshot, JobView } from '@deepseek-ai/dsh-api-job-controller/client';
+import type { JobsSnapshot } from '@deepseek-ai/dsh-api-job-controller/client';
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client';
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client';
 /** Job lifecycle states as seen on the wire. */
-export type JobStatus = JobView['status'];
+export type JobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed';
 /** One pending interaction reduced to the two facts a reminder needs. */
 export interface PendingView {
     /** Opaque request identity; a replacement request uses a new key. */
@@ -25,6 +25,12 @@ export interface SessionRowView {
     running: boolean;
     title?: string;
     pending?: PendingView;
+    /** Whether this session is a child subagent session. */
+    isSubagent?: boolean;
+    /** Whether this session is currently retained by DSH's main view. */
+    isMainView?: boolean;
+    /** Whether DSH marks this session as having an unread completion. */
+    completionUnread?: boolean;
 }
 /** Minimal per-job view (only what the detector needs). */
 export interface JobRowView {
