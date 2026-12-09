@@ -33,6 +33,7 @@ describe('task-notify settings store', () => {
       allSessions: false,
       review: true,
       failure: true,
+      anomaly: true,
       ignoreSubagents: true,
       browser: true,
       osChannel: 'auto',
@@ -51,6 +52,10 @@ describe('task-notify settings store', () => {
       mutedSessions: [],
       minDurationSeconds: 0,
       coalesceWindowSeconds: 0,
+      stallMinutes: 10,
+      toolErrorStreak: 4,
+      compactionBurst: 3,
+      pendingStaleMinutes: 5,
       rules: [],
     } satisfies TaskNotifySettings)
   })
@@ -86,18 +91,27 @@ describe('task-notify settings store', () => {
     setSettings({
       minDurationSeconds: 99999,
       coalesceWindowSeconds: 99,
+      stallMinutes: 999,
+      toolErrorStreak: 99,
+      compactionBurst: 99,
+      pendingStaleMinutes: 99,
       rules: [
         { id: 'r1', name: 'Prod', enabled: true, kinds: ['failure'], cwdPattern: '*/prod/*', action: 'urgent' },
       ],
     })
     expect(getSettings().minDurationSeconds).toBe(3600)
     expect(getSettings().coalesceWindowSeconds).toBe(30)
+    expect(getSettings().stallMinutes).toBe(120)
+    expect(getSettings().toolErrorStreak).toBe(20)
+    expect(getSettings().compactionBurst).toBe(10)
+    expect(getSettings().pendingStaleMinutes).toBe(60)
     expect(getSettings().rules).toHaveLength(1)
 
     const exported = exportSettingsJson()
     resetSettings()
     expect(getSettings().minDurationSeconds).toBe(0)
     expect(getSettings().coalesceWindowSeconds).toBe(0)
+    expect(getSettings().stallMinutes).toBe(10)
     expect(getSettings().rules).toEqual([])
 
     const res = importSettingsJson(exported)
@@ -105,6 +119,7 @@ describe('task-notify settings store', () => {
     if (res.ok) {
       expect(res.settings.minDurationSeconds).toBe(3600)
       expect(res.settings.coalesceWindowSeconds).toBe(30)
+      expect(res.settings.stallMinutes).toBe(120)
       expect(res.settings.rules[0]).toMatchObject({ id: 'r1', cwdPattern: '*/prod/*', action: 'urgent' })
     }
   })

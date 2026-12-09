@@ -38,6 +38,7 @@ export interface HostBridgeSettings {
     turn: boolean;
     job: boolean;
     failure: boolean;
+    anomaly: boolean;
     browser: boolean;
     osChannel: OsChannelMode;
     allSessions: boolean;
@@ -50,6 +51,10 @@ export interface HostBridgeSettings {
     mutedSessions: string[];
     minDurationSeconds: number;
     coalesceWindowSeconds: number;
+    stallMinutes: number;
+    toolErrorStreak: number;
+    compactionBurst: number;
+    pendingStaleMinutes: number;
     rules: RoutingRule[];
 }
 export declare const DEFAULT_HOST_SETTINGS: HostBridgeSettings;

@@ -18,6 +18,16 @@ import {
   sanitizeRoutingRules,
   type RoutingRule,
 } from './rules.ts'
+import {
+  clampCompactionBurst,
+  clampPendingStaleMinutes,
+  clampStallMinutes,
+  clampToolErrorStreak,
+  DEFAULT_COMPACTION_BURST,
+  DEFAULT_PENDING_STALE_MINUTES,
+  DEFAULT_STALL_MINUTES,
+  DEFAULT_TOOL_ERROR_STREAK,
+} from './watchdog.ts'
 
 /** Exact `/api/*` endpoints mounted by the host bridge on `connection.fetch`. */
 export const BRIDGE_STATUS_PATH = '/api/task-notify/status'
@@ -57,6 +67,7 @@ export interface HostBridgeSettings {
   turn: boolean
   job: boolean
   failure: boolean
+  anomaly: boolean
   browser: boolean
   osChannel: OsChannelMode
   allSessions: boolean
@@ -69,6 +80,10 @@ export interface HostBridgeSettings {
   mutedSessions: string[]
   minDurationSeconds: number
   coalesceWindowSeconds: number
+  stallMinutes: number
+  toolErrorStreak: number
+  compactionBurst: number
+  pendingStaleMinutes: number
   rules: RoutingRule[]
 }
 
@@ -77,6 +92,7 @@ export const DEFAULT_HOST_SETTINGS: HostBridgeSettings = {
   turn: true,
   job: true,
   failure: true,
+  anomaly: true,
   browser: true,
   osChannel: 'auto',
   allSessions: false,
@@ -89,6 +105,10 @@ export const DEFAULT_HOST_SETTINGS: HostBridgeSettings = {
   mutedSessions: [],
   minDurationSeconds: 0,
   coalesceWindowSeconds: 0,
+  stallMinutes: DEFAULT_STALL_MINUTES,
+  toolErrorStreak: DEFAULT_TOOL_ERROR_STREAK,
+  compactionBurst: DEFAULT_COMPACTION_BURST,
+  pendingStaleMinutes: DEFAULT_PENDING_STALE_MINUTES,
   rules: [],
 }
 
@@ -155,6 +175,7 @@ export function sanitizeHostSettings(raw: unknown): HostBridgeSettings | undefin
     turn: bool('turn', DEFAULT_HOST_SETTINGS.turn),
     job: bool('job', DEFAULT_HOST_SETTINGS.job),
     failure: bool('failure', DEFAULT_HOST_SETTINGS.failure),
+    anomaly: bool('anomaly', DEFAULT_HOST_SETTINGS.anomaly),
     browser: bool('browser', DEFAULT_HOST_SETTINGS.browser),
     osChannel,
     allSessions: bool('allSessions', DEFAULT_HOST_SETTINGS.allSessions),
@@ -167,6 +188,10 @@ export function sanitizeHostSettings(raw: unknown): HostBridgeSettings | undefin
     mutedSessions,
     minDurationSeconds: clampMinDurationSeconds(src.minDurationSeconds),
     coalesceWindowSeconds: clampCoalesceWindowSeconds(src.coalesceWindowSeconds),
+    stallMinutes: clampStallMinutes(src.stallMinutes),
+    toolErrorStreak: clampToolErrorStreak(src.toolErrorStreak),
+    compactionBurst: clampCompactionBurst(src.compactionBurst),
+    pendingStaleMinutes: clampPendingStaleMinutes(src.pendingStaleMinutes),
     rules: sanitizeRoutingRules(src.rules),
   }
 }

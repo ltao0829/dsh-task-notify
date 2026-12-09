@@ -37,6 +37,7 @@ const DEFAULTS: TaskNotifySettings = {
   allSessions: false,
   review: true,
   failure: true,
+  anomaly: true,
   ignoreSubagents: true,
   browser: true,
   osChannel: 'auto',
@@ -55,6 +56,10 @@ const DEFAULTS: TaskNotifySettings = {
   mutedSessions: [],
   minDurationSeconds: 0,
   coalesceWindowSeconds: 0,
+  stallMinutes: 10,
+  toolErrorStreak: 4,
+  compactionBurst: 3,
+  pendingStaleMinutes: 5,
   rules: [],
 }
 
@@ -114,7 +119,7 @@ describe('TaskNotifySettingsCard', () => {
     const page = await renderCard()
     expect(page.textContent).toContain('任务完成提醒')
     expect(page.querySelector('[data-testid="tn-status-pill"]')?.textContent).toContain('监听中')
-    expect(page.querySelectorAll('input[type=checkbox]')).toHaveLength(10)
+    expect(page.querySelectorAll('input[type=checkbox]')).toHaveLength(11)
     expect(page.querySelectorAll('select')).toHaveLength(2)
     expect(page.querySelector('textarea')).not.toBeNull()
     expect(page.textContent).toContain('{title}（任务标题）')
@@ -440,5 +445,22 @@ describe('TaskNotifySettingsCard', () => {
 
     await change(container.querySelector<HTMLInputElement>('[data-setting="coalesceWindowSeconds"]')!, '12')
     expect(getSettings().coalesceWindowSeconds).toBe(12)
+  })
+
+  it('toggles anomaly alerts and configures watchdog thresholds cleanly', async () => {
+    await renderCard()
+    await change(container.querySelector<HTMLInputElement>('[data-setting="stallMinutes"]')!, '15')
+    await change(container.querySelector<HTMLInputElement>('[data-setting="toolErrorStreak"]')!, '6')
+    await change(container.querySelector<HTMLInputElement>('[data-setting="compactionBurst"]')!, '4')
+    await change(container.querySelector<HTMLInputElement>('[data-setting="pendingStaleMinutes"]')!, '8')
+    expect(getSettings()).toMatchObject({
+      stallMinutes: 15,
+      toolErrorStreak: 6,
+      compactionBurst: 4,
+      pendingStaleMinutes: 8,
+    })
+
+    await click(container.querySelector<HTMLInputElement>('[data-setting="anomaly"]')!)
+    expect(getSettings().anomaly).toBe(false)
   })
 })

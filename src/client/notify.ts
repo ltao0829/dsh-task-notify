@@ -21,6 +21,7 @@ import {
   type OsChannelMode,
 } from '../shared/bridge.ts'
 import { formatDuration, pathBasename } from '../shared/rules.ts'
+import type { AnomalyKind } from '../shared/watchdog.ts'
 import { isSafeSoundUrl, type SoundMode, type ToastPosition } from './settings.ts'
 import type { TaskNotifyTranslate } from './locales.ts'
 import styles from './notify.module.css'
@@ -110,12 +111,21 @@ function ensureToastHost(position: ToastPosition): HTMLDivElement {
 export function toneOf(event: CompletionEvent): NotifyTone {
   if (event.kind === 'turn') return 'success'
   if (event.kind === 'review') return 'warning'
+  if (event.kind === 'anomaly') return event.anomalyKind === 'tool-loop' ? 'error' : 'warning'
   if (event.kind === 'failure') return 'error'
   if (event.job.status === 'failed' || event.job.status === 'killed') return 'error'
   return 'info'
 }
 
-/** Human title for one completion event. */
+/** Human label for a runtime anomaly kind. */
+function anomalyKindLabel(kind: AnomalyKind, t: TaskNotifyTranslate): string {
+  if (kind === 'tool-loop') return t('anomaly.toolLoop')
+  if (kind === 'compaction-loop') return t('anomaly.compactionLoop')
+  if (kind === 'pending-stale') return t('anomaly.pendingStale')
+  return t('anomaly.stall')
+}
+
+/** Human title for one completion or anomaly event. */
 function titleOf(event: CompletionEvent, t: TaskNotifyTranslate): string {
   if (event.kind === 'turn') return t('event.turn')
   if (event.kind === 'job') {
@@ -124,14 +134,19 @@ function titleOf(event: CompletionEvent, t: TaskNotifyTranslate): string {
     return t('event.jobCompleted')
   }
   if (event.kind === 'review') return t('event.review')
+  if (event.kind === 'anomaly') return t('event.anomaly')
   return t('event.failure')
 }
 
-/** Human body for one completion event. */
+/** Human body for one completion or anomaly event. */
 function bodyOf(event: CompletionEvent, t: TaskNotifyTranslate): string {
   if (event.kind === 'turn') return event.title ?? event.sessionId
   if (event.kind === 'job') return event.job.label === '' ? event.job.kind : event.job.kind + ': ' + event.job.label
   if (event.kind === 'review') return (event.title ?? event.sessionId) + ' · ' + reviewKindLabel(event.pending, t)
+  if (event.kind === 'anomaly') {
+    const detail = event.message === '' ? '' : ' · ' + event.message
+    return (event.title ?? event.sessionId) + ' · ' + anomalyKindLabel(event.anomalyKind, t) + detail
+  }
   return (event.title ?? event.sessionId) + (event.message === '' ? '' : ' · ' + event.message)
 }
 

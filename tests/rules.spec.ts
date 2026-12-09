@@ -109,7 +109,7 @@ describe('routing rules pure helpers', () => {
       },
       {
         id: 'r2',
-        kinds: ['turn', 'job', 'review', 'failure'],
+        kinds: ['turn', 'job', 'review', 'failure', 'anomaly'],
         action: 'toast-only',
       },
     ])

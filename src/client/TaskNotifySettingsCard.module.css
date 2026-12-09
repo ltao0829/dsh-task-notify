@@ -571,6 +571,10 @@
   border-left-color: #ef4444;
 }
 
+.inboxItem[data-severity="anomaly"] {
+  border-left-color: #f59e0b;
+}
+
 .inboxItem[data-severity="review"] {
   border-left-color: #f59e0b;
 }

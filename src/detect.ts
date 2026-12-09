@@ -12,6 +12,7 @@
 import type { JobsSnapshot, JobView } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { AnomalyKind } from './shared/watchdog.ts'
 
 /** Job lifecycle states as seen on the wire. */
 export type JobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed'
@@ -59,6 +60,7 @@ export type CompletionEvent =
   | { kind: 'job'; sessionId: string; cwd?: string; job: JobRowView }
   | { kind: 'review'; sessionId: string; pending: string; title?: string; cwd?: string }
   | { kind: 'failure'; sessionId: string; title?: string; cwd?: string; message: string }
+  | { kind: 'anomaly'; sessionId: string; title?: string; cwd?: string; anomalyKind: AnomalyKind; message: string }
 
 /** Job states that count as "finished". */
 const SETTLED: ReadonlySet<JobStatus> = new Set(['completed', 'killed', 'failed'])

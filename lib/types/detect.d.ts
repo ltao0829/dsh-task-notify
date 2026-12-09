@@ -11,6 +11,7 @@
 import type { JobsSnapshot } from '@deepseek-ai/dsh-api-job-controller/client';
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client';
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client';
+import type { AnomalyKind } from './shared/watchdog.ts';
 /** Job lifecycle states as seen on the wire. */
 export type JobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed';
 /** One pending interaction reduced to the two facts a reminder needs. */
@@ -69,6 +70,13 @@ export type CompletionEvent = {
     sessionId: string;
     title?: string;
     cwd?: string;
+    message: string;
+} | {
+    kind: 'anomaly';
+    sessionId: string;
+    title?: string;
+    cwd?: string;
+    anomalyKind: AnomalyKind;
     message: string;
 };
 /**

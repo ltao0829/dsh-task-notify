@@ -7,7 +7,7 @@
  * @module @ltao0829/dsh-task-notify/shared/rules
  */
 
-export const RULE_EVENT_KINDS = ['turn', 'job', 'review', 'failure'] as const
+export const RULE_EVENT_KINDS = ['turn', 'job', 'review', 'failure', 'anomaly'] as const
 export type RuleEventKind = (typeof RULE_EVENT_KINDS)[number]
 
 export const RULE_ACTIONS = ['silent', 'toast-only', 'standard', 'urgent'] as const

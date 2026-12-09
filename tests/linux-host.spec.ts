@@ -629,4 +629,66 @@ describe('Linux host notification backend', () => {
     }))).json() as { entries: unknown[] }
     expect(clearRes.entries).toHaveLength(0)
   })
+
+  it('observes Host session/event tool error streaks, compaction bursts, and stall timeouts without killing tasks', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 9, 2, 14, 0, 0))
+    const host = await setupHost()
+
+    await postSettings(host.route!, {
+      lang: 'zh',
+      settings: {
+        anomaly: true,
+        stallMinutes: 2,
+        toolErrorStreak: 2,
+        compactionBurst: 2,
+      },
+    })
+
+    const session = { id: 's-watch', header: { cwd: '/tmp/repo' } }
+    host.titles.set(session, { title: 'Long refactor' })
+    host.emit('agent/status', { agent: { session }, status: 'running' })
+
+    // 1. Consecutive tool/result errors trigger tool-loop anomaly.
+    host.emit('session/event', session, {
+      type: 'tool/result',
+      data: { error: { name: 'run_command', code: 'EXIT_1', reason: 'build failed' } },
+    })
+    host.emit('session/event', session, {
+      type: 'tool/result',
+      data: { message: { isError: true, toolName: 'run_command' } },
+    })
+    expect(spawnCalls).toHaveLength(1)
+    expect(spawnCalls[0].args.slice(-2)).toEqual([
+      '运行异常预警',
+      expect.stringContaining('工具连续报错'),
+    ])
+
+    // 2. Compaction burst triggers compaction-loop anomaly.
+    host.emit('session/event', session, { type: 'compaction/start', data: {} })
+    host.emit('session/event', session, { type: 'compaction/start', data: {} })
+    expect(spawnCalls).toHaveLength(2)
+    expect(spawnCalls[1].args.slice(-1)[0]).toContain('上下文频繁压缩')
+
+    // 3. Advancing past stallMinutes without new events triggers stall warning.
+    vi.advanceTimersByTime(120_000)
+    expect(spawnCalls).toHaveLength(3)
+    expect(spawnCalls[2].args.slice(-1)[0]).toContain('长时间无响应')
+
+    // Disabling anomaly suppresses further anomaly alerts.
+    await postSettings(host.route!, { settings: { anomaly: false } })
+    host.emit('session/event', session, {
+      type: 'tool/result',
+      data: { message: { isError: false, toolName: 'run_command' } },
+    })
+    host.emit('session/event', session, {
+      type: 'tool/result',
+      data: { error: { name: 'run_command', code: 'ERR' } },
+    })
+    host.emit('session/event', session, {
+      type: 'tool/result',
+      data: { error: { name: 'run_command', code: 'ERR' } },
+    })
+    expect(spawnCalls).toHaveLength(3)
+  })
 })

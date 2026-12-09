@@ -37,6 +37,11 @@ import {
   type BurstSummaryItem,
 } from './shared/inbox.ts'
 import { evaluateRules, formatDuration, pathBasename } from './shared/rules.ts'
+import {
+  createSessionWatchdog,
+  WATCHDOG_TICK_MS,
+  type AnomalyKind,
+} from './shared/watchdog.ts'
 
 /** Stable cordis plugin name (matches the cordis.patch.yml insert id). */
 export const name = 'task-notify'
@@ -52,6 +57,11 @@ const TEXT = {
     jobFailed: '后台任务失败',
     jobKilled: '后台任务被终止',
     failure: '任务失败',
+    anomaly: '运行异常预警',
+    anomalyStall: '长时间无响应',
+    anomalyToolLoop: '工具连续报错',
+    anomalyCompactionLoop: '上下文频繁压缩',
+    anomalyPendingStale: '等待审核超时',
     testTitle: '任务完成提醒测试',
     testBody: 'DeepSeek Harness 宿主系统通知通道工作正常',
   },
@@ -61,19 +71,25 @@ const TEXT = {
     jobFailed: 'Background job failed',
     jobKilled: 'Background job was killed',
     failure: 'Task failed',
+    anomaly: 'Runtime anomaly alert',
+    anomalyStall: 'Task stalled',
+    anomalyToolLoop: 'Repeated tool errors',
+    anomalyCompactionLoop: 'Frequent compaction',
+    anomalyPendingStale: 'Review wait timeout',
     testTitle: 'Task notify test',
     testBody: 'DeepSeek Harness host OS notification channel is ready',
   },
 } as const
 
-/** One completion event, shaped after the client half's CompletionEvent. */
+/** One completion or anomaly event, shaped after the client half's CompletionEvent. */
 interface NativeEvent {
-  kind: 'turn' | 'job' | 'failure'
+  kind: 'turn' | 'job' | 'failure' | 'anomaly'
   sessionId: string
   /** Best human-readable session label (title, cwd basename, or id). */
   title?: string
   cwd?: string
   durationMs?: number
+  anomalyKind?: AnomalyKind
   job?: { kind: string; label: string; status: string }
   message?: string
 }
@@ -96,6 +112,8 @@ interface SessionEventPayload {
     kind?: string
     label?: string
     status?: string
+    message?: { isError?: boolean; toolName?: string }
+    error?: { name?: string; code?: string; reason?: string }
   }
 }
 
@@ -178,7 +196,15 @@ export function apply(ctx: Context): void {
       if (event.job?.status === 'killed') return t('jobKilled')
       return t('jobCompleted')
     }
+    if (event.kind === 'anomaly') return t('anomaly')
     return t('failure')
+  }
+
+  const anomalyLabelOf = (kind: AnomalyKind | undefined): string => {
+    if (kind === 'tool-loop') return t('anomalyToolLoop')
+    if (kind === 'compaction-loop') return t('anomalyCompactionLoop')
+    if (kind === 'pending-stale') return t('anomalyPendingStale')
+    return t('anomalyStall')
   }
 
   const bodyOf = (event: NativeEvent): string => {
@@ -187,6 +213,10 @@ export function apply(ctx: Context): void {
       return event.job?.label === '' || event.job?.label === undefined
         ? (event.job?.kind ?? '')
         : `${event.job.kind}: ${event.job.label}`
+    }
+    if (event.kind === 'anomaly') {
+      const msg = event.message === '' || event.message === undefined ? '' : ` · ${event.message}`
+      return `${event.title ?? event.sessionId} · ${anomalyLabelOf(event.anomalyKind)}${msg}`
     }
     const message = event.message === '' || event.message === undefined ? '' : ` · ${event.message}`
     return `${event.title ?? event.sessionId}${message}`
@@ -216,6 +246,7 @@ export function apply(ctx: Context): void {
     if (!settings.enabled) return
     if (event.kind === 'turn' && !settings.turn) return
     if (event.kind === 'failure' && !settings.failure) return
+    if (event.kind === 'anomaly' && !settings.anomaly) return
     if (event.kind === 'job') {
       const failed = event.job?.status === 'failed' || event.job?.status === 'killed'
       if (failed ? !settings.failure : !settings.job) return
@@ -279,18 +310,60 @@ export function apply(ctx: Context): void {
     })
   }
 
+  const watchdog = createSessionWatchdog({
+    getConfig: () => ({
+      enabled: settings.enabled && settings.anomaly,
+      stallMinutes: settings.stallMinutes,
+      toolErrorStreak: settings.toolErrorStreak,
+      compactionBurst: settings.compactionBurst,
+      pendingStaleMinutes: settings.pendingStaleMinutes,
+    }),
+    onAlert: (alert) => {
+      fire({
+        kind: 'anomaly',
+        sessionId: alert.sessionId,
+        title: alert.title,
+        cwd: alert.cwd,
+        anomalyKind: alert.anomalyKind,
+        message: alert.message,
+      })
+    },
+  })
+
+  const startWatchdogTimer = (): (() => void) => {
+    const timer = setInterval(() => watchdog.tick(), WATCHDOG_TICK_MS)
+    timer.unref?.()
+    return () => {
+      clearInterval(timer)
+      watchdog.clear()
+    }
+  }
+  if (typeof hostCtx.effect === 'function') {
+    hostCtx.effect(startWatchdogTimer, 'task-notify: watchdog')
+  } else {
+    startWatchdogTimer()
+  }
+
   hostCtx.on('agent/status', ({ agent, status }) => {
     const id = agent.session?.id
     if (id === undefined) return
+    const skipSub = settings.ignoreSubagents && isSubagentSession(agent.session)
     if (status === 'running') {
       if (!runningSince.has(id)) runningSince.set(id, Date.now())
+      if (!skipSub) {
+        watchdog.markRunning(id, {
+          title: sessionTitleOf(agent.session),
+          cwd: agent.session?.header?.cwd,
+        })
+      }
       return
     }
     if (status === 'idle') {
+      watchdog.markIdle(id)
       const startedAt = runningSince.get(id)
       if (startedAt === undefined) return
       runningSince.delete(id)
-      if (!(settings.ignoreSubagents && isSubagentSession(agent.session))) {
+      if (!skipSub) {
         const durationMs = Math.max(0, Date.now() - startedAt)
         fire({
           kind: 'turn',
@@ -305,7 +378,10 @@ export function apply(ctx: Context): void {
 
   hostCtx.on('agent/disposed', ({ agent }) => {
     const id = agent.session?.id
-    if (id !== undefined) runningSince.delete(id)
+    if (id !== undefined) {
+      runningSince.delete(id)
+      watchdog.removeSession(id)
+    }
   })
 
   hostCtx.on('agent/error', ({ agent, error }) => {
@@ -321,19 +397,40 @@ export function apply(ctx: Context): void {
   })
 
   hostCtx.on('session/event', (session, event) => {
-    if (event.type !== 'job/settled' || event.data === undefined) return
-    if (isSubagentSession(session) && !settings.allSessions) return
-    fire({
-      kind: 'job',
-      sessionId: event.data.owner ?? session.id ?? '',
-      title: sessionTitleOf(session),
-      cwd: session.header?.cwd,
-      job: {
-        kind: event.data.kind ?? '',
-        label: event.data.label ?? '',
-        status: event.data.status ?? 'completed',
-      },
-    })
+    if (event.type === 'job/settled' && event.data !== undefined) {
+      if (isSubagentSession(session) && !settings.allSessions) return
+      fire({
+        kind: 'job',
+        sessionId: event.data.owner ?? session.id ?? '',
+        title: sessionTitleOf(session),
+        cwd: session.header?.cwd,
+        job: {
+          kind: event.data.kind ?? '',
+          label: event.data.label ?? '',
+          status: event.data.status ?? 'completed',
+        },
+      })
+      return
+    }
+
+    const sessionId = session.id
+    if (sessionId === undefined || (settings.ignoreSubagents && isSubagentSession(session))) return
+    const meta = { title: sessionTitleOf(session), cwd: session.header?.cwd }
+    if (event.type === 'tool/result') {
+      const err = event.data?.error
+      const msg = event.data?.message
+      const isError = err !== undefined || msg?.isError === true
+      watchdog.recordToolResult(sessionId, {
+        ...meta,
+        isError,
+        toolName: err?.name ?? msg?.toolName,
+        reason: err?.reason ?? err?.code,
+      })
+    } else if (event.type === 'compaction/start') {
+      watchdog.recordCompaction(sessionId, meta)
+    } else {
+      watchdog.recordActivity(sessionId, meta)
+    }
   })
 
   const mountBridge = (targetCtx: HostContext): (() => Promise<void>) | undefined => {

@@ -18,6 +18,16 @@ import {
   type RuleAction,
   type RuleEventKind,
 } from '../shared/rules.ts'
+import {
+  clampCompactionBurst,
+  clampPendingStaleMinutes,
+  clampStallMinutes,
+  clampToolErrorStreak,
+  DEFAULT_COMPACTION_BURST,
+  DEFAULT_PENDING_STALE_MINUTES,
+  DEFAULT_STALL_MINUTES,
+  DEFAULT_TOOL_ERROR_STREAK,
+} from '../shared/watchdog.ts'
 import { pushSettingsToHost } from './host-bridge.ts'
 
 /** Which sound a reminder plays. */
@@ -49,6 +59,8 @@ export interface TaskNotifySettings {
   review: boolean
   /** Remind when a turn or background job fails. */
   failure: boolean
+  /** Remind when runtime watchdog detects stall, tool-error loop, compaction burst, or stale review. */
+  anomaly: boolean
   /** Ignore events originating from child subagent sessions (`origin === 'subagent'`). */
   ignoreSubagents: boolean
   /** Also send an OS-level browser notification. */
@@ -85,6 +97,14 @@ export interface TaskNotifySettings {
   minDurationSeconds: number
   /** Burst coalescing window in seconds (`0` delivers immediately; `1..30` batches dense bursts). */
   coalesceWindowSeconds: number
+  /** Silence duration in minutes before emitting a `stall` alert (`0` disables). */
+  stallMinutes: number
+  /** Consecutive tool error count before emitting a `tool-loop` alert (`0` disables). */
+  toolErrorStreak: number
+  /** Compaction count in a single run before emitting a `compaction-loop` alert (`0` disables). */
+  compactionBurst: number
+  /** Minutes a pending review/approval may sit unhandled before alerting (`0` disables). */
+  pendingStaleMinutes: number
   /** Ordered conditional routing rules evaluated top-to-bottom. */
   rules: RoutingRule[]
 }
@@ -96,6 +116,7 @@ const DEFAULTS: TaskNotifySettings = {
   allSessions: false,
   review: true,
   failure: true,
+  anomaly: true,
   ignoreSubagents: true,
   browser: true,
   osChannel: 'auto',
@@ -114,6 +135,10 @@ const DEFAULTS: TaskNotifySettings = {
   mutedSessions: [],
   minDurationSeconds: 0,
   coalesceWindowSeconds: 0,
+  stallMinutes: DEFAULT_STALL_MINUTES,
+  toolErrorStreak: DEFAULT_TOOL_ERROR_STREAK,
+  compactionBurst: DEFAULT_COMPACTION_BURST,
+  pendingStaleMinutes: DEFAULT_PENDING_STALE_MINUTES,
   rules: [],
 }
 
@@ -225,6 +250,7 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     allSessions: bool(parsed.allSessions, DEFAULTS.allSessions),
     review: bool(parsed.review, DEFAULTS.review),
     failure: bool(parsed.failure, DEFAULTS.failure),
+    anomaly: bool(parsed.anomaly, DEFAULTS.anomaly),
     ignoreSubagents: bool(parsed.ignoreSubagents, DEFAULTS.ignoreSubagents),
     browser: bool(parsed.browser, DEFAULTS.browser),
     osChannel: whitelist(parsed.osChannel, OS_CHANNEL_MODES, DEFAULTS.osChannel),
@@ -243,6 +269,10 @@ function sanitize(parsed: Partial<TaskNotifySettings>): TaskNotifySettings {
     mutedSessions: normalizeMutedSessions(parsed.mutedSessions),
     minDurationSeconds: clampMinDurationSeconds(parsed.minDurationSeconds),
     coalesceWindowSeconds: clampCoalesceWindowSeconds(parsed.coalesceWindowSeconds),
+    stallMinutes: clampStallMinutes(parsed.stallMinutes),
+    toolErrorStreak: clampToolErrorStreak(parsed.toolErrorStreak),
+    compactionBurst: clampCompactionBurst(parsed.compactionBurst),
+    pendingStaleMinutes: clampPendingStaleMinutes(parsed.pendingStaleMinutes),
     rules: sanitizeRoutingRules(parsed.rules),
   }
 }

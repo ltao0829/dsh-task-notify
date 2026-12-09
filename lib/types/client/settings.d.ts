@@ -31,6 +31,8 @@ export interface TaskNotifySettings {
     review: boolean;
     /** Remind when a turn or background job fails. */
     failure: boolean;
+    /** Remind when runtime watchdog detects stall, tool-error loop, compaction burst, or stale review. */
+    anomaly: boolean;
     /** Ignore events originating from child subagent sessions (`origin === 'subagent'`). */
     ignoreSubagents: boolean;
     /** Also send an OS-level browser notification. */
@@ -67,6 +69,14 @@ export interface TaskNotifySettings {
     minDurationSeconds: number;
     /** Burst coalescing window in seconds (`0` delivers immediately; `1..30` batches dense bursts). */
     coalesceWindowSeconds: number;
+    /** Silence duration in minutes before emitting a `stall` alert (`0` disables). */
+    stallMinutes: number;
+    /** Consecutive tool error count before emitting a `tool-loop` alert (`0` disables). */
+    toolErrorStreak: number;
+    /** Compaction count in a single run before emitting a `compaction-loop` alert (`0` disables). */
+    compactionBurst: number;
+    /** Minutes a pending review/approval may sit unhandled before alerting (`0` disables). */
+    pendingStaleMinutes: number;
     /** Ordered conditional routing rules evaluated top-to-bottom. */
     rules: RoutingRule[];
 }

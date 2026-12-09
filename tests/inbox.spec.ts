@@ -80,7 +80,7 @@ describe('shared inbox and burst coalescing', () => {
     expect(digest.totalUnread).toBe(3)
     expect(digest.sessionsAffected).toBe(3)
     expect(digest.urgentCount).toBe(1)
-    expect(digest.counts).toEqual({ turn: 1, job: 0, review: 1, failure: 1 })
+    expect(digest.counts).toEqual({ turn: 1, job: 0, review: 1, failure: 1, anomaly: 0 })
     expect(digest.oldestUnreadAt).toBe(100)
     expect(digest.newestUnreadAt).toBe(300)
     expect(digest.highlights.map((h) => h.id)).toEqual(['3', '2'])
@@ -94,18 +94,19 @@ describe('shared inbox and burst coalescing', () => {
 
     const batch = [
       { kind: 'failure' as const, sessionId: 's1', title: 'Fail', body: 'API crash', priority: 'high' as const },
+      { kind: 'anomaly' as const, sessionId: 's5', title: 'Warn', body: 'Stalled 10m', priority: 'normal' as const },
       { kind: 'review' as const, sessionId: 's2', title: 'Review', body: 'Plan check', priority: 'normal' as const },
       { kind: 'job' as const, sessionId: 's3', title: 'Job', body: 'vitest', priority: 'normal' as const },
       { kind: 'turn' as const, sessionId: 's4', title: 'Turn', body: 'Docs update', priority: 'normal' as const },
     ]
     const zhSummary = summarizeBurstBatch(batch, 'zh')
-    expect(zhSummary.title).toBe('收到 4 条任务提醒（1 失败、1 审核、1 后台、1 完成）')
-    expect(zhSummary.body).toBe('API crash · Plan check · vitest 等 4 项')
+    expect(zhSummary.title).toBe('收到 5 条任务提醒（1 失败、1 异常、1 审核、1 后台、1 完成）')
+    expect(zhSummary.body).toBe('API crash · Stalled 10m · Plan check 等 5 项')
     expect(zhSummary.priority).toBe('high')
 
     const enSummary = summarizeBurstBatch(batch, 'en')
-    expect(enSummary.title).toBe('4 task alerts (1 failed, 1 review, 1 job, 1 turn)')
-    expect(enSummary.body).toBe('API crash · Plan check · vitest +1 more')
+    expect(enSummary.title).toBe('5 task alerts (1 failed, 1 anomaly, 1 review, 1 job, 1 turn)')
+    expect(enSummary.body).toBe('API crash · Stalled 10m · Plan check +2 more')
   })
 
   it('coalesces dense bursts on timer, flushes immediately when urgent or 0ms, and disposes cleanly', () => {

@@ -6,7 +6,7 @@
  * and priority routing behave identically everywhere.
  * @module @ltao0829/dsh-task-notify/shared/rules
  */
-export declare const RULE_EVENT_KINDS: readonly ["turn", "job", "review", "failure"];
+export declare const RULE_EVENT_KINDS: readonly ["turn", "job", "review", "failure", "anomaly"];
 export type RuleEventKind = (typeof RULE_EVENT_KINDS)[number];
 export declare const RULE_ACTIONS: readonly ["silent", "toast-only", "standard", "urgent"];
 export type RuleAction = (typeof RULE_ACTIONS)[number];

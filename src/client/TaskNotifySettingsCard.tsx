@@ -29,6 +29,16 @@ import {
   pathBasename,
   type RulePresetId,
 } from '../shared/rules.ts'
+import {
+  clampCompactionBurst,
+  clampPendingStaleMinutes,
+  clampStallMinutes,
+  clampToolErrorStreak,
+  MAX_COMPACTION_BURST,
+  MAX_PENDING_STALE_MINUTES,
+  MAX_STALL_MINUTES,
+  MAX_TOOL_ERROR_STREAK,
+} from '../shared/watchdog.ts'
 import { clearInbox, getInboxEntries, markInboxRead, subscribeInbox } from './inbox.ts'
 import {
   exportSettingsJson,
@@ -77,6 +87,7 @@ type BooleanSettingKey =
   | 'allSessions'
   | 'review'
   | 'failure'
+  | 'anomaly'
   | 'ignoreSubagents'
   | 'browser'
   | 'titleBadge'
@@ -87,6 +98,7 @@ const EVENT_ROWS: readonly RowSpec[] = [
   { key: 'allSessions', label: 'settings.allSessions', hint: 'settings.allSessionsHint', sub: true },
   { key: 'review', label: 'settings.review', hint: 'settings.reviewHint' },
   { key: 'failure', label: 'settings.failure', hint: 'settings.failureHint' },
+  { key: 'anomaly', label: 'settings.anomaly', hint: 'settings.anomalyHint' },
   { key: 'ignoreSubagents', label: 'settings.ignoreSubagents', hint: 'settings.ignoreSubagentsHint' },
 ]
 
@@ -125,12 +137,13 @@ const OS_CHANNEL_OPTIONS: ReadonlyArray<{ value: OsChannelMode; label: SettingsC
 const PLACEHOLDERS = ['{title}', '{session}', '{kind}', '{cwd}', '{duration}'] as const
 const MAX_VISIBLE_INBOX = 12
 
-type InboxFilter = 'all' | 'unread' | 'failure' | 'review'
+type InboxFilter = 'all' | 'unread' | 'failure' | 'anomaly' | 'review'
 
 const INBOX_FILTERS: ReadonlyArray<{ value: InboxFilter; label: SettingsCardKey }> = [
   { value: 'all', label: 'settings.inboxFilterAll' },
   { value: 'unread', label: 'settings.inboxFilterUnread' },
   { value: 'failure', label: 'settings.inboxFilterFailure' },
+  { value: 'anomaly', label: 'settings.inboxFilterAnomaly' },
   { value: 'review', label: 'settings.inboxFilterReview' },
 ]
 
@@ -139,6 +152,7 @@ const RULE_KIND_OPTIONS: ReadonlyArray<{ value: RuleEventKind; label: SettingsCa
   { value: 'job', label: 'settings.ruleKindJob' },
   { value: 'review', label: 'settings.ruleKindReview' },
   { value: 'failure', label: 'settings.ruleKindFailure' },
+  { value: 'anomaly', label: 'settings.ruleKindAnomaly' },
 ]
 
 const RULE_ACTION_OPTIONS: ReadonlyArray<{ value: RuleAction; label: SettingsCardKey }> = [
@@ -266,6 +280,7 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
     .filter((entry) => {
       if (inboxFilter === 'unread') return entry.status === 'unread'
       if (inboxFilter === 'failure') return entry.kind === 'failure'
+      if (inboxFilter === 'anomaly') return entry.kind === 'anomaly'
       if (inboxFilter === 'review') return entry.kind === 'review'
       return true
     })
@@ -566,6 +581,11 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
                 {digest.counts.failure > 0 ? (
                   <span className={styles.pill} data-tone="error">
                     {`${digest.counts.failure} ${t('settings.inboxFilterFailure')}`}
+                  </span>
+                ) : null}
+                {digest.counts.anomaly > 0 ? (
+                  <span className={styles.pill} data-tone="warn">
+                    {`${digest.counts.anomaly} ${t('settings.inboxFilterAnomaly')}`}
                   </span>
                 ) : null}
                 {digest.counts.review > 0 ? (
@@ -873,6 +893,107 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
               ))}
             </div>
           )}
+        </div>
+      </Card>
+
+      <Card title={t('settings.group.watchdog')} disabled={!settings.enabled || !settings.anomaly}>
+        <div className={styles.fieldBlock}>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <label className={styles.label} htmlFor="tn-stall-minutes">{t('settings.stallMinutes')}</label>
+              <span className={styles.hint}>{t('settings.stallMinutesHint')}</span>
+            </span>
+            <input
+              id="tn-stall-minutes"
+              type="number"
+              data-setting="stallMinutes"
+              className={`${styles.input} ${styles.numberInput}`}
+              min={0}
+              max={MAX_STALL_MINUTES}
+              step={1}
+              value={settings.stallMinutes}
+              onChange={(event) => {
+                if (event.target.value === '') return
+                const parsed = Number(event.target.value)
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_STALL_MINUTES) {
+                  setSetting('stallMinutes', Math.round(parsed))
+                }
+              }}
+              onBlur={(event) => setSetting('stallMinutes', clampStallMinutes(Number(event.target.value)))}
+            />
+          </div>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <label className={styles.label} htmlFor="tn-tool-error-streak">{t('settings.toolErrorStreak')}</label>
+              <span className={styles.hint}>{t('settings.toolErrorStreakHint')}</span>
+            </span>
+            <input
+              id="tn-tool-error-streak"
+              type="number"
+              data-setting="toolErrorStreak"
+              className={`${styles.input} ${styles.numberInput}`}
+              min={0}
+              max={MAX_TOOL_ERROR_STREAK}
+              step={1}
+              value={settings.toolErrorStreak}
+              onChange={(event) => {
+                if (event.target.value === '') return
+                const parsed = Number(event.target.value)
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_TOOL_ERROR_STREAK) {
+                  setSetting('toolErrorStreak', Math.round(parsed))
+                }
+              }}
+              onBlur={(event) => setSetting('toolErrorStreak', clampToolErrorStreak(Number(event.target.value)))}
+            />
+          </div>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <label className={styles.label} htmlFor="tn-compaction-burst">{t('settings.compactionBurst')}</label>
+              <span className={styles.hint}>{t('settings.compactionBurstHint')}</span>
+            </span>
+            <input
+              id="tn-compaction-burst"
+              type="number"
+              data-setting="compactionBurst"
+              className={`${styles.input} ${styles.numberInput}`}
+              min={0}
+              max={MAX_COMPACTION_BURST}
+              step={1}
+              value={settings.compactionBurst}
+              onChange={(event) => {
+                if (event.target.value === '') return
+                const parsed = Number(event.target.value)
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_COMPACTION_BURST) {
+                  setSetting('compactionBurst', Math.round(parsed))
+                }
+              }}
+              onBlur={(event) => setSetting('compactionBurst', clampCompactionBurst(Number(event.target.value)))}
+            />
+          </div>
+          <div className={styles.fieldTop}>
+            <span className={styles.rowText}>
+              <label className={styles.label} htmlFor="tn-pending-stale">{t('settings.pendingStaleMinutes')}</label>
+              <span className={styles.hint}>{t('settings.pendingStaleMinutesHint')}</span>
+            </span>
+            <input
+              id="tn-pending-stale"
+              type="number"
+              data-setting="pendingStaleMinutes"
+              className={`${styles.input} ${styles.numberInput}`}
+              min={0}
+              max={MAX_PENDING_STALE_MINUTES}
+              step={1}
+              value={settings.pendingStaleMinutes}
+              onChange={(event) => {
+                if (event.target.value === '') return
+                const parsed = Number(event.target.value)
+                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_PENDING_STALE_MINUTES) {
+                  setSetting('pendingStaleMinutes', Math.round(parsed))
+                }
+              }}
+              onBlur={(event) => setSetting('pendingStaleMinutes', clampPendingStaleMinutes(Number(event.target.value)))}
+            />
+          </div>
         </div>
       </Card>
 

@@ -38,6 +38,7 @@ import {
   type BurstSummaryItem,
 } from '../shared/inbox.ts'
 import { evaluateRules, type RuleDecision } from '../shared/rules.ts'
+import { createSessionWatchdog, WATCHDOG_TICK_MS } from '../shared/watchdog.ts'
 import { getHostBridgeStatus, probeHostBridge, pushSettingsToHost } from './host-bridge.ts'
 import { getInboxEntries, markInboxRead, recordInboxEntry, syncInboxFromHost } from './inbox.ts'
 import { ensureAudioUnlock, notifyEvent, resolveNotification, type NotifyOptions } from './notify.ts'
@@ -77,7 +78,7 @@ function toRuleInput(event: CompletionEvent) {
     sessionId: event.sessionId,
     title: event.kind === 'job' ? undefined : event.title,
     cwd: event.cwd,
-    message: event.kind === 'failure' ? event.message : undefined,
+    message: event.kind === 'failure' || event.kind === 'anomaly' ? event.message : undefined,
     jobKind: event.kind === 'job' ? event.job.kind : undefined,
     jobLabel: event.kind === 'job' ? event.job.label : undefined,
     jobStatus: event.kind === 'job' ? event.job.status : undefined,
@@ -177,6 +178,7 @@ export function apply(ctx: Context): void {
 
   const recentFailureAt = new Map<string, number>()
   const runningSince = new Map<string, number>()
+  const trackedWatchdogIds = new Set<string>()
   const unfocusedFinishedIds = new Set<string>()
   let latestSnapshot: SnapshotView | null = null
   let titleSyncing = false
@@ -268,6 +270,46 @@ export function apply(ctx: Context): void {
       }
     }
   }
+
+  const watchdog = createSessionWatchdog({
+    getConfig: () => {
+      const cfg = getSettings()
+      return {
+        enabled: cfg.enabled && cfg.anomaly,
+        stallMinutes: cfg.stallMinutes,
+        toolErrorStreak: cfg.toolErrorStreak,
+        compactionBurst: cfg.compactionBurst,
+        pendingStaleMinutes: cfg.pendingStaleMinutes,
+      }
+    },
+    onAlert: (alert) => {
+      const cfg = getSettings()
+      if (!cfg.enabled || !cfg.anomaly) return
+      if (isMutedSession(cfg, alert.sessionId)) return
+      const row = sessions.list.getSnapshot().byId[alert.sessionId as SessionKey]
+      if (cfg.ignoreSubagents && row?.origin === 'subagent') return
+      const anomalyEvent: CompletionEvent = {
+        kind: 'anomaly',
+        sessionId: alert.sessionId,
+        ...(alert.title === undefined ? {} : { title: alert.title }),
+        ...(alert.cwd === undefined ? {} : { cwd: alert.cwd }),
+        anomalyKind: alert.anomalyKind,
+        message: alert.message,
+      }
+      const decision = evaluateRules(toRuleInput(anomalyEvent), {
+        minDurationSeconds: cfg.minDurationSeconds,
+        rules: cfg.rules,
+      })
+      if (!decision.allow) return
+      if (isQuietTime(cfg) && !decision.bypassQuiet) return
+      const isMain = (row?.retainedBy?.mainView ?? 0) > 0
+      if (!isWindowFocused()) {
+        unfocusedFinishedIds.add(alert.sessionId)
+        syncTitleBadge()
+      }
+      dispatchEvent(anomalyEvent, cfg, decision, isMain)
+    },
+  })
 
   const syncTitleBadge = (): void => {
     if (typeof document === 'undefined') return
@@ -445,6 +487,26 @@ export function apply(ctx: Context): void {
       }
     }
 
+    // Keep client watchdog aligned with live running & pending-interaction state.
+    for (const id of [...trackedWatchdogIds]) {
+      if (next.sessions[id] === undefined) {
+        trackedWatchdogIds.delete(id)
+        watchdog.removeSession(id)
+      }
+    }
+    for (const [id, row] of Object.entries(next.sessions)) {
+      if (cfg.ignoreSubagents && row.isSubagent) continue
+      trackedWatchdogIds.add(id)
+      const meta = { title: row.title, cwd: row.cwd }
+      if (row.running) watchdog.markRunning(id, meta)
+      else watchdog.markIdle(id)
+      if (row.pending !== undefined) {
+        watchdog.markPending(id, row.pending.key, row.pending.kind, meta)
+      } else {
+        watchdog.clearPending(id)
+      }
+    }
+
     if (events.length === 0) {
       syncTitleBadge()
       return
@@ -556,6 +618,7 @@ export function apply(ctx: Context): void {
       const lang = activeLocaleLang()
       const parts: string[] = []
       if (digest.counts.failure > 0) parts.push(lang === 'zh' ? `${digest.counts.failure} 失败` : `${digest.counts.failure} failed`)
+      if (digest.counts.anomaly > 0) parts.push(lang === 'zh' ? `${digest.counts.anomaly} 异常` : `${digest.counts.anomaly} anomaly`)
       if (digest.counts.review > 0) parts.push(lang === 'zh' ? `${digest.counts.review} 审核` : `${digest.counts.review} review`)
       if (digest.counts.job > 0) parts.push(lang === 'zh' ? `${digest.counts.job} 后台` : `${digest.counts.job} job`)
       if (digest.counts.turn > 0) parts.push(lang === 'zh' ? `${digest.counts.turn} 完成` : `${digest.counts.turn} turn`)
@@ -609,8 +672,13 @@ export function apply(ctx: Context): void {
       titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true })
     }
 
+    const watchdogTimer = setInterval(() => watchdog.tick(), WATCHDOG_TICK_MS)
+
     reconcile()
     return () => {
+      clearInterval(watchdogTimer)
+      watchdog.clear()
+      trackedWatchdogIds.clear()
       disposeAudioUnlock()
       for (const unsubscribe of unsubscribers) unsubscribe()
       if (hasWindow) {

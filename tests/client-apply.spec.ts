@@ -561,4 +561,34 @@ describe('apply(ctx)', () => {
 
     vi.useRealTimers()
   })
+
+  it('triggers Client pending-stale and stall watchdog alerts via interval ticks', () => {
+    vi.useFakeTimers()
+    setSetting('stallMinutes', 2)
+    setSetting('pendingStaleMinutes', 1)
+
+    const harness = createHarness()
+    apply(harness.ctx as never)
+    harness.start()
+
+    harness.list.set(listState({
+      w: { running: true, displayTitle: 'Overnight Job', cwd: '/repo/worker' },
+    }))
+    harness.sessionStatus.set(statusState({
+      w: { running: true, pending: { key: 'req-1', kind: 'approval' } },
+    }))
+    clearToastsDom()
+
+    // 1 minute passes -> pending-stale fires.
+    vi.advanceTimersByTime(60_000)
+    expect(toastText()).toContain('task-notify:anomaly.pendingStale')
+
+    // Pending cleared; another minute passes (total 2m running with no stop) -> stall fires.
+    clearToastsDom()
+    harness.sessionStatus.set(statusState({ w: { running: true } }))
+    vi.advanceTimersByTime(60_000)
+    expect(toastText()).toContain('task-notify:anomaly.stall')
+
+    vi.useRealTimers()
+  })
 })

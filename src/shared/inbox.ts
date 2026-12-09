@@ -56,7 +56,7 @@ export interface BurstSummaryItem {
 
 const PRIORITIES: ReadonlySet<AlertPriority> = new Set(['low', 'normal', 'high', 'critical'])
 const PRIORITY_RANK: Record<AlertPriority, number> = { low: 0, normal: 1, high: 2, critical: 3 }
-const KIND_SEVERITY_RANK: Record<RuleEventKind, number> = { failure: 3, review: 2, job: 1, turn: 0 }
+const KIND_SEVERITY_RANK: Record<RuleEventKind, number> = { failure: 4, anomaly: 3, review: 2, job: 1, turn: 0 }
 
 /** Clamp burst-coalescing window seconds into `0..30` (0 disables batching). */
 export function clampCoalesceWindowSeconds(value: unknown): number {
@@ -159,7 +159,7 @@ export function buildCatchUpDigest(
   entries: readonly InboxEntry[],
   maxHighlights: number = 5,
 ): CatchUpDigest {
-  const counts: Record<RuleEventKind, number> = { turn: 0, job: 0, review: 0, failure: 0 }
+  const counts: Record<RuleEventKind, number> = { turn: 0, job: 0, review: 0, failure: 0, anomaly: 0 }
   const unread: InboxEntry[] = []
   const sessions = new Set<string>()
   let urgentCount = 0
@@ -217,7 +217,7 @@ export function summarizeBurstBatch(
     }
   }
 
-  const counts: Record<RuleEventKind, number> = { turn: 0, job: 0, review: 0, failure: 0 }
+  const counts: Record<RuleEventKind, number> = { turn: 0, job: 0, review: 0, failure: 0, anomaly: 0 }
   const snippets: string[] = []
   const seenLabels = new Set<string>()
   for (const item of items) {
@@ -231,6 +231,7 @@ export function summarizeBurstBatch(
 
   const parts: string[] = []
   if (counts.failure > 0) parts.push(lang === 'zh' ? `${counts.failure} 失败` : `${counts.failure} failed`)
+  if (counts.anomaly > 0) parts.push(lang === 'zh' ? `${counts.anomaly} 异常` : `${counts.anomaly} anomaly`)
   if (counts.review > 0) parts.push(lang === 'zh' ? `${counts.review} 审核` : `${counts.review} review`)
   if (counts.job > 0) parts.push(lang === 'zh' ? `${counts.job} 后台` : `${counts.job} job`)
   if (counts.turn > 0) parts.push(lang === 'zh' ? `${counts.turn} 完成` : `${counts.turn} turn`)

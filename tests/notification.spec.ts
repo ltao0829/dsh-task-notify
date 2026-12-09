@@ -196,6 +196,25 @@ describe('notifyEvent', () => {
     expect(text).toContain('任务失败')
     expect(text).toContain('quota exceeded')
   })
+
+  it('renders runtime anomaly alerts with distinct warning/error tones and localized labels', async () => {
+    const { notifyEvent } = await import('../src/client/notify.ts')
+    notifyEvent(
+      { kind: 'anomaly', sessionId: 's1', title: 'Agent A', anomalyKind: 'stall', message: 'No progress for 10m' },
+      base,
+      t,
+    )
+    notifyEvent(
+      { kind: 'anomaly', sessionId: 's2', title: 'Agent B', anomalyKind: 'tool-loop', message: '4 consecutive tool errors' },
+      base,
+      t,
+    )
+    const toasts = [...toastHost().querySelectorAll('[role="status"]')]
+    expect(toasts.map((el) => el.getAttribute('data-tone'))).toEqual(['warning', 'error'])
+    expect(toastHost().textContent).toContain('运行异常预警')
+    expect(toastHost().textContent).toContain('长时间无响应')
+    expect(toastHost().textContent).toContain('工具连续报错')
+  })
 })
 
 describe('custom templates', () => {
