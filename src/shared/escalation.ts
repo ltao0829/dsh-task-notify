@@ -147,7 +147,11 @@ function isBlockedHost(hostname: string): boolean {
   return (
     host === '0.0.0.0'
     || host === '::'
+    || host === '::ffff:0:0'
+    || host === '::ffff:0.0.0.0'
     || host.startsWith('169.254.')
+    || host.startsWith('::ffff:a9fe:')
+    || host.startsWith('::ffff:169.254.')
     || host.startsWith('fe80:')
     || host === 'metadata.google.internal'
   )

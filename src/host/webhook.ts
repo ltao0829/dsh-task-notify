@@ -167,7 +167,7 @@ export function createHostWebhookStore(opts?: {
       const timestampSec = Math.floor(nowFn() / 1000)
       const headers: Record<string, string> = {
         'content-type': 'application/json',
-        'user-agent': 'dsh-task-notify/0.3.0',
+        'user-agent': 'dsh-task-notify/1.0.0',
         'x-dsh-task-notify-timestamp': String(timestampSec),
       }
       if (state.secret) {

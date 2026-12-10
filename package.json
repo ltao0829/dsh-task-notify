@@ -1,12 +1,12 @@
 {
   "name": "@ltao0829/dsh-task-notify",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "engines": {
     "node": ">=22.0.0",
     "dsh": "^0.2.0-rc.2"
   },
   "packageManager": "pnpm@10.34.5",
-  "description": "Task-completion reminder for DeepSeek Harness 0.2: in-page toast, OS notification, and sound when an agent turn or background job finishes",
+  "description": "Lifecycle governance and multi-channel notifications for DeepSeek Harness 0.2: cross-platform OS alerts, smart routing rules, persistent inbox & catch-up digest, non-destructive anomaly watchdog, and timeout escalation with host-only HMAC webhooks.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",

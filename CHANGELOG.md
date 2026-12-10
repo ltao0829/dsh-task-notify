@@ -6,23 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
-Planned work is tracked in exactly one place: the [Roadmap](./README.md#roadmap) in `README.md`. This file records what has shipped, so an item appears here only once it is implemented — not when it is merely intended.
+## [1.0.0] - 2026-12-10
+
+First major release on the DeepSeek Harness `0.2.x` line (preserving `@^0.2.0-rc.2` peer compatibility for seamless upgrades from `0.3.0`). Turns `dsh-task-notify` into a full lifecycle notification and runtime governance plugin across 5 stages:
 
 ### Added
 
-- **Powertools-inspired settings experience & interactive toasts.**
-  - Redesigned `TaskNotifySettingsCard` with CSS Modules (`TaskNotifySettingsCard.module.css`) using DSH 0.2 theme tokens: grouped setting cards, pill toggles, live status & notification permission badges (with one-click permission grant), one-click **Test reminder** & **Preview sound** buttons, clickable template placeholder chips with live toast preview, DSH live session mute chips driven by `props.useSessions`, and JSON **Export / Import / Reset** controls.
-  - Upgraded toast notifications (`notify.module.css` + `notify.ts`) with severity tones (`success` / `info` / `warning` / `error`), inline SVG icons, a dismiss button, and a hover-pausable countdown progress bar; clicking an OS notification focuses the window and closes the alert.
-  - Added a 3-note **Chime triad** Web Audio sound mode, `isSafeSoundUrl` scheme validation (blocking `javascript:` / `data:text/html` / `file:` / control chars), and cross-tab `storage` synchronization in `settings.ts`.
-- **DeepSeek Harness 0.2 deep adaptation.**
-  - Added a `(N)` window-title unread badge (`titleBadge`, default on) inspired by Agy Powertools, tracking `uiSession.sessionStatus` (`completionUnread` + `pendingInteraction`) and unfocused finished sessions with `MutationObserver` protection and clean teardown restoration.
-  - Added `focusPolicy` (`always` / `background-session` / `unfocused`) leveraging DSH 0.2's `retainedBy.mainView` and window focus/visibility state, plus `ignoreSubagents` (default on) filtering child sessions (`origin === 'subagent'`).
-  - Added `list.phase === 'ready'` hydration gating and 1500 ms `lastAgentError` → `turn` coalescing so failed turns do not emit a duplicate "Turn finished" reminder.
-- **Raised watcher and notification renderer test coverage.** `src/client/index.ts` rose to 88.63% statements / 76.61% branches / 100% functions / 93.3% lines, and `src/client/notify.ts` rose to 96.6% statements / 84.45% branches / 94.59% functions / 100% lines; global coverage thresholds in `vitest.config.ts` tightened to 89 / 80 / 90 / 93 against measured 91.38 / 82.6 / 92.56 / 95.09.
+- **Stage 1 — Unified cross-platform host notification backend & HTTP bridge.**
+  - Added host-side native OS notification dispatchers for **Windows** (WinRT Toast via env vars `DSH_TN_TITLE`/`DSH_TN_BODY`), **macOS** (`osascript` via `argv`), and **Linux** (`notify-send` with `gdbus` fallback) in `src/host/native-notify.ts`.
+  - Mounted `/api/task-notify/{status,settings,test}` through `connection.fetch.register` (`src/host/bridge.ts`) using lazy `ctx.inject(['connection'], ...)` wiring and `osChannel` (`auto` / `host` / `browser`) loopback deduplication.
+- **Stage 2 — Conditional filtering & smart routing engine.**
+  - Added pure shared rule evaluator (`src/shared/rules.ts`) with elapsed turn tracking, global `minDurationSeconds` suppression, top-to-bottom ordered rules matching event kinds, `*` `cwd` wildcards, keywords, and duration, routing into `silent`, `toast-only`, `standard`, or `urgent` (bypassing quiet hours & focus suppression).
+  - Added `{cwd}` and `{duration}` template placeholders and rule-preset UI editor in `TaskNotifySettingsCard`.
+- **Stage 3 — Burst coalescing, persistent inbox & away catch-up digest.**
+  - Added `createBurstCoalescer` & `summarizeBurstBatch` (`src/shared/inbox.ts`, `coalesceWindowSeconds` 0–30s), atomic host inbox store (`src/host/inbox-store.ts` persisting to `<DSH_HOME>/storages/dsh-task-notify/inbox.json`), `/api/task-notify/inbox{,/ack,/clear}` routes, client away catch-up digest toasts, and an inbox management card.
+- **Stage 4 — Non-destructive runtime anomaly watchdog.**
+  - Added `createSessionWatchdog` (`src/shared/watchdog.ts`) detecting `stall`, `tool-loop`, `compaction-loop`, and `pending-stale` strictly as alert-only signals (never interrupting or aborting tasks), surfaced across Host `session/event`, Client intervals, rules, and settings UI.
+- **Stage 5 — Multi-tier timeout escalation & host-only HMAC-SHA256 webhooks.**
+  - Added `createEscalationEngine` (`src/shared/escalation.ts`) and atomic host secret store (`src/host/webhook.ts` writing only to `<DSH_HOME>/storages/dsh-task-notify/webhook-secret.json`, never in `localStorage` or JSON exports) supporting `generic`, `bark`, `feishu`, `dingtalk`, `wecom`, and `slack` payloads with `X-DSH-Task-Notify-Signature` (`HMAC-SHA256`) and strict HTTPS/loopback SSRF checks.
+  - Added `/api/task-notify/webhook` (`GET`/`POST`), `/api/task-notify/webhook/test`, and `/api/task-notify/escalation/event` routes.
+- **UI, UX & DSH 0.2 adaptation (merged from pre-1.0 development):**
+  - Powertools-style grouped settings UI (`TaskNotifySettingsCard.module.css`), severity-toned interactive toasts (`notify.module.css`), `chime` Web Audio triad, `titleBadge` `(N)` unread counter with `MutationObserver` guard, `focusPolicy`, `ignoreSubagents`, `phase === 'ready'` hydration gate, and 1500 ms `lastAgentError` → `turn` coalescing.
 
-### Changed
+### Fixed
 
-- **Sharpened the install-cooldown note against a measured run.** Four minutes after `0.3.0` published, the bare `dsh plugin add @ltao0829/dsh-task-notify` resolved to `0.1.0` — pnpm's `minimumReleaseAge` window admits the newest release *older* than 24 hours, which is not necessarily the immediately previous one — and DSH refused it with an explicit peer-mismatch error and restored `package.json`, the lockfile, and `node_modules`. Both READMEs now describe that instead of "silently resolves to the previous release".
+- **Immediate host ack on focused main sessions.** When a notification fires while the target `mainView` session is focused, the client now immediately calls `/api/task-notify/inbox/ack` so unattended escalation cannot spuriously trigger for an alert already seen on screen.
+- **IPv4-mapped IPv6 SSRF protection & input bounds.** Blocked `[::ffff:169.254.*]` / `[::ffff:0.0.0.0]` targets in `validateWebhookUrl`, aligned `user-agent` header to `dsh-task-notify/1.0.0`, and added `onBlur` bounds clamping on escalation numeric inputs.
 
 ## [0.3.0] - 2026-10-02
 

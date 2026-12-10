@@ -591,4 +591,25 @@ describe('apply(ctx)', () => {
 
     vi.useRealTimers()
   })
+
+  it('acks the host inbox immediately when a notification fires on a focused mainView session', () => {
+    const fetchMock = vi.fn(async () => new Response('ok', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const harness = createHarness()
+    apply(harness.ctx as never)
+    harness.start()
+
+    harness.list.set(listState({ focusSess: { running: true, displayTitle: 'Active Session', mainView: 1 } }))
+    harness.list.set(listState({ focusSess: { running: false, displayTitle: 'Active Session', mainView: 1 } }))
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/task-notify/inbox/ack',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ sessionId: 'focusSess' }),
+      }),
+    )
+    vi.unstubAllGlobals()
+  })
 })

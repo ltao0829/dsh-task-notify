@@ -1,6 +1,6 @@
 # dsh-task-notify
 
-**Lifecycle notifications for AI coding agents — currently supporting DeepSeek Harness 0.2.**
+**Lifecycle governance and multi-channel notifications for AI coding agents — built for DeepSeek Harness 0.2.**
 
 [![CI](https://github.com/ltao0829/dsh-task-notify/actions/workflows/ci.yml/badge.svg)](https://github.com/ltao0829/dsh-task-notify/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/@ltao0829/dsh-task-notify)](https://www.npmjs.com/package/@ltao0829/dsh-task-notify)
@@ -9,15 +9,16 @@
 
 [简体中文](./README.md) · **English**
 
-Get notified the moment a long-running agent task **completes**, **fails**, settles a **background job**, or needs **human input** (approval / plan review / question) — without staring at a background tab.
+Get notified the moment a long-running agent task **completes**, **fails**, settles a **background job**, needs **human input** (approval / plan review / question), or hits a **runtime anomaly** — across cross-platform host OS alerts, interactive toasts, audio cues, `(N)` title badges, persistent inbox & away catch-up digests, and HMAC-signed webhooks.
 
 ## Features
 
-- **Four lifecycle triggers** — Turn completion, background job completion (`completed` / `failed` / `killed`), review needed (approval / plan review / question), and failures.
-- **Multi-channel alerts + title badge** — Interactive in-page toast (severity tone, SVG icon, close button, hover-to-pause timer), OS desktop notification (browser Notification on Windows/macOS, native `notify-send` / D-Bus host backend on Linux), Web Audio / custom sound (`off` / `single` / `double` / `chime` / `custom`), and a `(N)` window-title unread badge.
-- **Deep DSH 0.2 integration** — Hydrates after `phase === 'ready'`, filters child subagent alerts (`origin === 'subagent'`), deduplicates trailing turn events after `lastAgentError`, and supports `mainView` + window-focus suppression.
-- **Powertools-style settings UI** — Grouped cards in **Settings → Plugins → Task completion reminder** with live status/permission badges, one-click test reminder & sound preview, template chips with live preview, live session mute chips, and JSON config export / import / reset.
-- **Local & private** — No external servers, telemetry, or API keys; settings stay in `localStorage` (`dsh.taskNotify.v3`).
+- **Five lifecycle & anomaly triggers** — Turn completion, background job completion (`completed` / `failed` / `killed`), review needed (approval / plan review / question), failures, and a **non-destructive runtime anomaly watchdog** (`stall`, `tool-loop`, `compaction-loop`, `pending-stale` — alert-only, never kills or aborts running tasks).
+- **Unified cross-platform host native notifications** — Native OS backends for **Windows** (WinRT Toast), **macOS** (`osascript` via safe `argv`), and **Linux** (`notify-send` / D-Bus `gdbus`) keep delivering even when browser tabs are minimized or closed, with `auto` / `host` / `browser` loopback deduplication.
+- **Conditional filtering & smart routing engine** — Suppress trivial quick turns via `minDurationSeconds` and route events top-to-bottom by workspace wildcard (`cwdPattern`), keywords (`keywordPattern`), event kinds, and duration into `silent`, `toast-only`, `standard`, or `urgent` (bypasses quiet hours & focus suppression). Templates support `{title}`, `{session}`, `{kind}`, `{cwd}`, and `{duration}`.
+- **Burst coalescing, persistent inbox & away catch-up digest** — Batch rapid completions inside `0–30s`, keep a bounded host inbox (`<DSH_HOME>/storages/dsh-task-notify/inbox.json`), automatically ack alerts for focused `mainView` sessions, and pop an **away catch-up digest** upon returning.
+- **Multi-tier timeout escalation & host-only HMAC webhooks** — Escalate unattended unread alerts by initial delay, repeat interval, max attempts (1–3), and priority scope, automatically canceling once acknowledged. Supports Generic JSON, Bark, Feishu, DingTalk, WeCom, and Slack payloads with `X-DSH-Task-Notify-Signature` (`HMAC-SHA256`) and strict HTTPS/loopback SSRF validation.
+- **Strict secret boundary** — Webhook URLs and HMAC secrets are persisted **exclusively on host disk** (`webhook-secret.json`, `0o600` best-effort) — never saved to browser `localStorage`, never included in exported JSON backups, and never returned unmasked over HTTP.
 
 ## Requirements
 
@@ -40,7 +41,7 @@ Open **Settings → Plugins** in the DeepSeek Harness desktop app and install `@
 
 ```sh
 # Install from npm (specify version range to bypass pnpm's 24h release cooldown)
-dsh plugin --profile <web|desktop> add @ltao0829/dsh-task-notify@^0.3.0
+dsh plugin --profile <web|desktop> add @ltao0829/dsh-task-notify@^1.0.0
 
 # Or install the latest code directly from GitHub
 dsh plugin --profile <web|desktop> add git+https://github.com/ltao0829/dsh-task-notify.git
@@ -58,24 +59,24 @@ For `dsh web`, restart the server and refresh the browser, then allow browser no
 dsh plugin --profile <web|desktop> remove @ltao0829/dsh-task-notify
 ```
 
-Or remove it from **Settings → Plugins** in the desktop app. Clear `localStorage` key `dsh.taskNotify.v3` if you want a clean reset.
+Or remove it from **Settings → Plugins** in the desktop app. To clear local state, remove `dsh.taskNotify.v3` / `dsh.taskNotify.inbox.v1` from `localStorage` and `<DSH_HOME>/storages/dsh-task-notify/` on host disk.
 
 </details>
 
 ## Configuration
 
-All options live in **Settings → Plugins → Task completion reminder** (stored in `localStorage` under `dsh.taskNotify.v3`, with automatic migration from `v2`):
+All settings live under **Settings → Plugins → Task completion reminder** (stored in `dsh.taskNotify.v3` with automatic `v2` migration; host persists only inbox history and masked-isolated webhook credentials):
 
-| Setting | Default | Description |
+| Group | Defaults | Description |
 | --- | --- | --- |
-| Enable & event toggles | On | Master toggle, turn completion, background job, watch all sessions (off), review needed, failure, ignore subagents |
-| Channels & focus policy | Always | Browser notification, `(N)` title unread badge, and trigger timing (`Always` / `Background or unfocused` / `Unfocused only`) |
-| Sound & audio URL | None / 100% | `None` / `Single` / `Double` / `Chime` / `Custom URL` + volume slider and preview |
-| Toast style & templates | Bottom right / 5s | Screen corner, duration (`3–15s`), custom title/body templates (`{title}`, `{session}`, `{kind}`) with live preview |
-| Quiet hours & muted sessions | Off / empty | Local time window (supports overnight e.g. `22:00` → `08:00`) and per-session mute (with live session chips) |
-| Backup & reset | — | Export/import `dsh-task-notify-settings` JSON or restore defaults |
-
-In-page toasts stay active as the fallback whenever OS notifications or audio are blocked. Templates render as plain text.
+| Events & subagents | On | Master toggle, turn completion, background job, watch all sessions (off), review needed, failures, runtime anomaly alerts, ignore subagents |
+| Inbox & away digest | Enabled | Filter by all / unread / failure / anomaly / review, mark read or clear synced with `/api/task-notify/inbox*`, away catch-up summary toast |
+| Filtering & routing rules | Empty | Global `minDurationSeconds`, burst coalescing (`0–30s`), presets, and ordered wildcard/keyword routing rules |
+| Runtime anomaly watchdog | 10m / 4 / 3 / 5m | Non-destructive thresholds for `stall`, `tool-loop`, `compaction-loop`, and `pending-stale` (`0` disables any check) |
+| Escalation & webhook | Off / 5m / 15m / 2 | Multi-tier timeout escalation policy + 6-format `HMAC-SHA256` webhook stored strictly on host |
+| Channels & focus | Auto dedup / Always | OS channel preference (`auto` / `host` / `browser`), `(N)` title unread badge, and focus policy |
+| Sound & templates | None / Bottom right / 5s | Five sound presets + custom URL, 4 corners, `3–15s` duration, 5 placeholders (`{title}` `{session}` `{kind}` `{cwd}` `{duration}`) |
+| Quiet hours & backup | Off / empty | Overnight quiet window, live session mute chips, JSON export/import (excludes webhook secrets), and reset |
 
 ## Development & Links
 
@@ -88,7 +89,7 @@ pnpm run coverage
 pnpm run verify:profile # tests pack + install + web boot in an isolated DSH_HOME
 ```
 
-- [简体中文 README](./README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Verification Evidence](./docs/verification-evidence.md) · [BSD-3-Clause License](./LICENSE)
+- [简体中文 README](./README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md) · [Verification Evidence](./docs/verification-evidence.md) · [BSD-3-Clause License](./LICENSE)
 
 ## Star
 

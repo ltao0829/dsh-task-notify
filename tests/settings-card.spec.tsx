@@ -290,7 +290,9 @@ describe('TaskNotifySettingsCard', () => {
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     await renderCard()
 
-    setSetting('soundMode', 'chime')
+    await act(async () => {
+      setSetting('soundMode', 'chime')
+    })
     await click(container.querySelector('[data-action="export"]')!)
     expect(clickSpy).toHaveBeenCalledTimes(1)
     expect(container.querySelector('[data-testid="tn-config-feedback"]')?.textContent).toContain('已导出配置文件')
@@ -325,7 +327,9 @@ describe('TaskNotifySettingsCard', () => {
       })
       expect(container.querySelector('[data-testid="tn-config-feedback"]')?.getAttribute('role')).toBe('alert')
     }
-    resetSettings()
+    await act(async () => {
+      resetSettings()
+    })
   })
 
   it('re-renders when the store changes from outside the card', async () => {

@@ -78,6 +78,8 @@ describe('escalation policy & webhook helpers', () => {
     expect(validateWebhookUrl('ftp://example.com/hook').ok).toBe(false)
     expect(validateWebhookUrl('https://user:pass@example.com/hook').ok).toBe(false)
     expect(validateWebhookUrl('https://169.254.169.254/latest/meta-data').ok).toBe(false)
+    expect(validateWebhookUrl('https://[::ffff:169.254.169.254]/latest/meta-data').ok).toBe(false)
+    expect(validateWebhookUrl('https://[::ffff:0.0.0.0]/hook').ok).toBe(false)
     expect(validateWebhookUrl('http://0.0.0.0:8080/hook').ok).toBe(false)
     expect(validateWebhookUrl('https://example.com/\n').ok).toBe(false)
   })

@@ -1075,6 +1075,7 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
                       setSetting('escalationDelayMinutes', clampEscalationDelayMinutes(parsed))
                     }
                   }}
+                  onBlur={(event) => setSetting('escalationDelayMinutes', clampEscalationDelayMinutes(Number(event.target.value)))}
                 />
               </div>
 
@@ -1099,6 +1100,7 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
                       setSetting('escalationRepeatMinutes', clampEscalationRepeatMinutes(parsed))
                     }
                   }}
+                  onBlur={(event) => setSetting('escalationRepeatMinutes', clampEscalationRepeatMinutes(Number(event.target.value)))}
                 />
               </div>
 
@@ -1123,6 +1125,7 @@ export function TaskNotifySettingsCard(props: TaskNotifySettingsCardProps) {
                       setSetting('escalationMaxAttempts', clampEscalationMaxAttempts(parsed))
                     }
                   }}
+                  onBlur={(event) => setSetting('escalationMaxAttempts', clampEscalationMaxAttempts(Number(event.target.value)))}
                 />
               </div>
 

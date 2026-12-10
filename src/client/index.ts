@@ -250,7 +250,9 @@ export function apply(ctx: Context): void {
       status: focused && isMain ? 'read' : 'unread',
     })
 
-    if (cfg.escalationEnabled && event.kind === 'review' && !(focused && isMain)) {
+    if (focused && isMain) {
+      markInboxRead({ sessionId: event.sessionId })
+    } else if (cfg.escalationEnabled && event.kind === 'review') {
       mirrorEscalationEvent({
         kind: 'review',
         sessionId: event.sessionId,
